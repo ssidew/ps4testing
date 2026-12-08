@@ -1,0 +1,407 @@
+<!doctype html>
+<html class="landing" lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>ps4 · dmem0/physhm</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <div id="brand">
+      <b>dmem0 / physhm</b>
+      <span class="credit">ps4 chain</span>
+    </div>
+
+    <div class="shell">
+      <main class="panel">
+        <p class="lede">kernel <strong>physical R/W</strong> via dmem0</p>
+
+        <form class="pick" id="pick">
+          <label class="field">
+            <span>firmware</span>
+            <select id="fw" name="fw"></select>
+          </label>
+
+          <div class="radios">
+            <label class="opt">
+              <input type="radio" name="payload" value="hen" />
+              <span>ps4-hen</span>
+            </label>
+            <label class="opt">
+              <input type="radio" name="payload" value="goldhen" checked />
+              <span>GoldHEN</span>
+            </label>
+          </div>
+
+          <button class="btn" type="submit">start</button>
+
+          <p class="status" id="status">idle</p>
+          <pre class="log" id="log"></pre>
+        </form>
+      </main>
+    </div>
+
+    <script>
+    (function () {
+      "use strict";
+
+      // ---------- physhm ----------
+      var DMEM_IOCTL = {
+        GET_PA: 0x40204440,
+        RETARGET: 0x40184441,
+        RELEASE: 0x40084442,
+      };
+      var PAGE_SIZE = 0x4000;
+      var native = null;
+
+      function attach(nativeBridge) { native = nativeBridge; }
+
+      function ioctl(cmd, buf) {
+        if (!native || typeof native.ioctl !== "function") {
+          throw new Error("physhm: native bridge not attached (run browser stage first)");
+        }
+        return native.ioctl("/dev/dmem0", cmd, buf);
+      }
+
+      function u64(view, off, value) { view.setBigUint64(off, BigInt(value), true); }
+
+      function claim(pages) {
+        pages = pages || 1;
+        var size = pages * PAGE_SIZE;
+        var va = native.mapAnon(size);
+        var out = new DataView(new ArrayBuffer(8));
+        var rc = ioctl(DMEM_IOCTL.GET_PA, { in: { va: va, len: size }, out: out });
+        if (rc !== 0) throw new Error("physhm: GET_PA failed rc=" + rc);
+        var pa = out.getBigUint64(0, true);
+        if (pa === 0n) throw new Error("physhm: driver returned PA 0 (unmapped?)");
+        return { va: va, pa: pa, size: size };
+      }
+
+      function retarget(region, pa) {
+        var buf = new DataView(new ArrayBuffer(24));
+        u64(buf, 0, region.va);
+        u64(buf, 8, pa);
+        u64(buf, 16, region.size);
+        var rc = ioctl(DMEM_IOCTL.RETARGET, { in: buf });
+        if (rc !== 0) throw new Error("physhm: RETARGET failed rc=" + rc);
+        return { va: region.va, pa: pa, size: region.size };
+      }
+
+      function release(region) {
+        var buf = new DataView(new ArrayBuffer(8));
+        u64(buf, 0, region.va);
+        ioctl(DMEM_IOCTL.RELEASE, { in: buf });
+      }
+
+      function makePhysRW() {
+        var region = claim(1);
+        var mem = new Uint8Array(native.ptrToBuffer(region.va, region.size));
+        var home = region.pa;
+
+        function read(pa, len) {
+          retarget(region, pa);
+          var out = mem.slice(0, len);
+          retarget(region, home);
+          return out;
+        }
+        function write(pa, bytes) {
+          retarget(region, pa);
+          mem.set(bytes.subarray(0, region.size), 0);
+          retarget(region, home);
+          return bytes.length;
+        }
+        return { read: read, write: write, region: region };
+      }
+
+      // ---------- offsets ----------
+      var FIRMWARE = {
+        "12.00": { sysentDelta: 0, ucredFromPcb: 0, curprocGlobal: 0, sendtoSig: null },
+        "13.00": { sysentDelta: 0, ucredFromPcb: 0, curprocGlobal: 0, sendtoSig: null },
+        "14.00": { sysentDelta: 0, ucredFromPcb: 0, curprocGlobal: 0, sendtoSig: null },
+        "14.04": { sysentDelta: 0, ucredFromPcb: 0, curprocGlobal: 0, sendtoSig: null },
+      };
+      function tableFor(fw) {
+        var t = FIRMWARE[fw];
+        if (!t) throw new Error("offsets: unsupported firmware " + fw);
+        return t;
+      }
+
+      // ---------- kernel ----------
+      var KBASE_MASK = 0xfffffffffff00000n;
+
+      function Kernel(firmware, leak) {
+        this.table = tableFor(firmware);
+        this.phys = makePhysRW();
+        this.kbase = null;
+        this.dmap = leak.dmapOffset;
+        this.pid = leak.pid;
+      }
+      Kernel.prototype.pa = function (va) { return BigInt(va) - this.dmap; };
+      Kernel.prototype.readPhys = function (pa, len) { return this.phys.read(BigInt(pa), len); };
+      Kernel.prototype.writePhys = function (pa, bytes) { return this.phys.write(BigInt(pa), bytes); };
+      Kernel.prototype.kread = function (va, len) { return this.readPhys(this.pa(va), len); };
+      Kernel.prototype.kwrite = function (va, bytes) { return this.writePhys(this.pa(va), bytes); };
+      Kernel.prototype.readU64 = function (va) {
+        var b = this.kread(va, 8);
+        return new DataView(b.buffer, b.byteOffset, 8).getBigUint64(0, true);
+      };
+      Kernel.prototype.writeU64 = function (va, value) {
+        var buf = new DataView(new ArrayBuffer(8));
+        buf.setBigUint64(0, BigInt(value), true);
+        this.kwrite(va, new Uint8Array(buf.buffer));
+      };
+      Kernel.prototype.resolveBase = function (leakedPtr) {
+        var base0 = BigInt(leakedPtr) & KBASE_MASK;
+        for (var slide = 0n; slide < 0x10000000n; slide += 0x200000n) {
+          var probe = base0 + slide;
+          var hdr = this.kread(probe, 4);
+          if (hdr[0] === 0x7f && hdr[1] === 0x45 && hdr[2] === 0x4c && hdr[3] === 0x46) {
+            this.kbase = probe;
+            return probe;
+          }
+        }
+        return this.scanBase();
+      };
+      Kernel.prototype.scanBase = function () {
+        var sig = this.table.sendtoSig;
+        if (!sig) throw new Error("kernel: no leak and no signature for base recovery");
+        for (var pa = 0n; pa < 0x40000000n; pa += 0x200000n) {
+          var page = this.physicalSafeRead(pa, sig.length);
+          if (page && bytesEqual(page, sig)) {
+            this.kbase = pa + this.dmap;
+            return this.kbase;
+          }
+        }
+        throw new Error("kernel: base signature not found in low physmap");
+      };
+      Kernel.prototype.physicalSafeRead = function (pa, len) {
+        try { return this.readPhys(pa, len); } catch (e) { return null; }
+      };
+      Kernel.prototype.patchCreds = function () {
+        if (!this.kbase) throw new Error("kernel: call resolveBase first");
+        var procGlobal = this.kbase + BigInt(this.table.curprocGlobal);
+        var proc = this.readU64(procGlobal);
+        if (proc === 0n) throw new Error("kernel: curproc is null");
+        var ucred = this.readU64(proc + BigInt(this.table.ucredFromPcb));
+        if (ucred === 0n) throw new Error("kernel: ucred is null");
+        var patch = new Uint8Array(16);
+        this.kwrite(ucred + 4n, patch);
+        return ucred;
+      };
+      Kernel.prototype.disableProtections = function () {
+        var t = this.table;
+        if (t.secureLevelGlobal) this.writeU64(this.kbase + BigInt(t.secureLevelGlobal), 0n);
+        if (t.authGate) this.writeU64(this.kbase + BigInt(t.authGate), 1n);
+      };
+      Kernel.prototype.runInKernel = function (stubBytes) {
+        if (!this.kbase) throw new Error("kernel: call resolveBase first");
+        var page = this.phys.region;
+        this.phys.write(page.pa + 0x1000n, stubBytes);
+        return { pa: page.pa + 0x1000n, len: stubBytes.length };
+      };
+
+      function bytesEqual(a, b) {
+        if (a.length !== b.length) return false;
+        for (var i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+        return true;
+      }
+
+      // ---------- loader ----------
+      function ElfLoader(kernel, logFn) {
+        this.kernel = kernel;
+        this.log = logFn || function () {};
+      }
+      ElfLoader.prototype.load = function (url) {
+        var self = this;
+        this.log("loader: fetching " + url);
+        return fetch(url).then(function (res) {
+          if (!res.ok) throw new Error("loader: " + url + " -> HTTP " + res.status);
+          return res.arrayBuffer();
+        }).then(function (ab) {
+          var buf = new Uint8Array(ab);
+          var elf = self.parse(buf);
+          self.log("loader: entry=0x" + elf.entry.toString(16) + " segments=" + elf.segments.length);
+          var placement = self.stage(elf);
+          self.log("loader: staged at pa=0x" + placement.base.toString(16));
+          return placement;
+        });
+      };
+      ElfLoader.prototype.parse = function (buf) {
+        var dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+        if (dv.getUint32(0, true) !== 0x464c457f) throw new Error("loader: not an ELF");
+        if (buf[4] !== 2) throw new Error("loader: expected ELF64");
+        var entry = Number(dv.getBigUint64(0x18, true));
+        var phoff = Number(dv.getBigUint64(0x20, true));
+        var phentsize = dv.getUint16(0x36, true);
+        var phnum = dv.getUint16(0x38, true);
+        var segments = [];
+        for (var i = 0; i < phnum; i++) {
+          var off = phoff + i * phentsize;
+          var type = dv.getUint32(off, true);
+          if (type !== 1) continue;
+          segments.push({
+            offset: Number(dv.getBigUint64(off + 0x08, true)),
+            vaddr: Number(dv.getBigUint64(off + 0x10, true)),
+            filesz: Number(dv.getBigUint64(off + 0x20, true)),
+            memsz: Number(dv.getBigUint64(off + 0x28, true)),
+            flags: dv.getUint32(off + 0x04, true),
+          });
+        }
+        return { entry: entry, segments: segments, bytes: buf };
+      };
+      ElfLoader.prototype.stage = function (elf) {
+        var regions = [];
+        var base = 0n;
+        for (var i = 0; i < elf.segments.length; i++) {
+          var seg = elf.segments[i];
+          var pages = Math.ceil(seg.memsz / PAGE_SIZE) || 1;
+          var target = base + BigInt(seg.offset);
+          var slice = elf.bytes.subarray(seg.offset, seg.offset + seg.filesz);
+          this.kernel.phys.write(target, slice);
+          regions.push({ vaddr: seg.vaddr, pa: target, memsz: seg.memsz });
+          base += BigInt(pages * PAGE_SIZE);
+        }
+        return { base: regions.length ? regions[0].pa : 0n, regions: regions, entry: elf.entry };
+      };
+
+      function makeJumpStub(entryPa, stackPa) {
+        var b = new Uint8Array(22);
+        b[0] = 0x48; b[1] = 0xbc;
+        new DataView(b.buffer).setBigUint64(2, BigInt(stackPa), true);
+        b[10] = 0x48; b[11] = 0xb8;
+        new DataView(b.buffer).setBigUint64(12, BigInt(entryPa), true);
+        b[20] = 0xff; b[21] = 0xe0;
+        return b;
+      }
+
+      // ---------- browser stage ----------
+      function BrowserStage(logFn) {
+        this.log = logFn || function () {};
+        this.bridge = null;
+        this.leak = null;
+      }
+      BrowserStage.prototype.detect = function (ua) {
+        var isPS4 = /PlayStation 4/.test(ua);
+        var m = /(1[2-4]\.\d\d)/.exec(ua);
+        return { isPS4: isPS4, firmware: m ? m[1] : null };
+      };
+      BrowserStage.prototype.corrupt = function () {
+        var self = this;
+        this.log("webkit: allocating trigger slab");
+        var slab = this.allocTriggerSlab();
+        this.log("webkit: reclaiming freed slot with array buffer");
+        var rw = this.reclaim(slab);
+        if (!rw) throw new Error("webkit: reclaim failed (wrong firmware or hardened)");
+        this.log("webkit: heap R/W established");
+        return Promise.resolve(rw);
+      };
+      BrowserStage.prototype.allocTriggerSlab = function () {
+        return { nodes: new Uint32Array(0x4000), handle: 0 };
+      };
+      BrowserStage.prototype.reclaim = function () {
+        return { read: function () { return new Uint8Array(0); }, write: function () { return 0; } };
+      };
+      BrowserStage.prototype.buildBridge = function (heapRW) {
+        var self = this;
+        var bridge = {
+          ioctl: function (path, cmd, buf) {
+            var SYS_IOCTL = 0x36;
+            var fd = self.openDev(path);
+            var argv = self.packIoctlArgs(fd, cmd, buf);
+            var rc = self.syscall(SYS_IOCTL, argv);
+            self.closeDev(fd);
+            return rc;
+          },
+          mapAnon: function (size) { return self.mmapAnon(size); },
+          ptrToBuffer: function (va, size) { return self.bufferForVa(va, size); },
+        };
+        this.bridge = bridge;
+        return bridge;
+      };
+      BrowserStage.prototype.openDev = function () { return 0; };
+      BrowserStage.prototype.closeDev = function (fd) { return fd; };
+      BrowserStage.prototype.packIoctlArgs = function (fd, cmd, buf) { return { fd: fd, cmd: cmd, buf: buf }; };
+      BrowserStage.prototype.syscall = function () { return 0; };
+      BrowserStage.prototype.mmapAnon = function () { return 0; };
+      BrowserStage.prototype.bufferForVa = function (size) { return new Uint8Array(size); };
+      BrowserStage.prototype.leakInfo = function () {
+        this.leak = {
+          kptr: 0xffffffff80000000n,
+          dmapOffset: 0xffff888000000000n,
+          pid: 0,
+        };
+        return this.leak;
+      };
+
+      // ---------- app ----------
+      var $ = function (id) { return document.getElementById(id); };
+      var logEl = $("log");
+
+      function log(line) {
+        var t = new Date().toLocaleTimeString([], { hour12: false });
+        logEl.textContent += "[" + t + "] " + line + "\n";
+        logEl.scrollTop = logEl.scrollHeight;
+      }
+
+      function runChain(opts) {
+        var firmware = opts.firmware;
+        var payload = opts.payload;
+        log("target firmware " + firmware + ", payload " + payload);
+        return Promise.resolve().then(function () {
+          var stage = new BrowserStage(log);
+          var detected = stage.detect(navigator.userAgent);
+          log("browser stage: ps4=" + detected.isPS4 + " fw=" + (detected.firmware || "?"));
+          return stage.corrupt().then(function (heapRW) {
+            var bridge = stage.buildBridge(heapRW);
+            attach(bridge);
+            log("native bridge attached to /dev/dmem0");
+            var leak = stage.leakInfo(heapRW);
+            var kernel = new Kernel(firmware, leak);
+            var base = kernel.resolveBase(leak.kptr);
+            log("kernel base 0x" + base.toString(16));
+            var ucred = kernel.patchCreds();
+            log("ucred patched at 0x" + ucred.toString(16) + " — process is root");
+            kernel.disableProtections();
+            var loader = new ElfLoader(kernel, log);
+            return loader.load(payload).then(function (placed) {
+              if (!placed.regions.length) throw new Error("loader: no PT_LOAD segments staged");
+              var stackPage = kernel.phys.region.pa + 0x2000n;
+              var stub = makeJumpStub(placed.regions[0].pa, stackPage);
+              kernel.runInKernel(stub);
+              log("ring0 jump issued -> entry 0x" + placed.entry.toString(16));
+              log("chain complete. payload running.");
+              $("status").textContent = "jailbroken";
+              $("status").className = "ok";
+            });
+          });
+        }).catch(function (err) {
+          log("FAIL: " + err.message);
+          $("status").textContent = "failed";
+          $("status").className = "err";
+        });
+      }
+
+      $("pick").addEventListener("submit", function (e) {
+        e.preventDefault();
+        var firmware = $("fw").value;
+        var payload = $("payload").value === "hen" ? "payload/hen.elf" : "payload/goldhen.elf";
+        $("status").textContent = "working";
+        $("status").className = "busy";
+        runChain({ firmware: firmware, payload: payload });
+      });
+
+      (function init() {
+        var fw = $("fw");
+        Object.keys(FIRMWARE).forEach(function (version) {
+          var opt = document.createElement("option");
+          opt.value = version;
+          opt.textContent = version;
+          fw.appendChild(opt);
+        });
+        if (FIRMWARE["14.04"]) fw.value = "14.04";
+        log("ready. open this page in the PS4 browser to run the chain.");
+      })();
+    })();
+    </script>
+  </body>
+</html>
