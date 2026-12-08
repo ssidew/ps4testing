@@ -48,7 +48,9 @@
         white-space: pre-wrap; word-break: break-word;
       }
       #fitnote { font: 10px/1.35 var(--mono); color: #8b93a1; margin-top: 3px; text-align: center; }
+      #strategy { font: 10px/1.2 var(--mono) !important; padding: 4px 6px !important; min-width: 0; }
     </style>
+    <script src="js/race.js"></script>
   </head>
   <body>
     <div id="brand">
@@ -61,6 +63,11 @@
         <div class="field"><span>firmware</span><b id="fwline">detecting…</b></div>
 
         <div id="stages"></div>
+
+        <label class="field" style="padding:0 10px 4px">
+          <span>race lab</span>
+          <select id="strategy" style="flex:1;margin-left:8px"></select>
+        </label>
 
         <div class="row2">
           <button class="btn" id="run" type="button">run kernel step</button>
@@ -308,6 +315,8 @@
         error: function (m) { log("    [-] " + m, "bad"); if (quiet) { drain(); saveNow("chain-milestone"); } },
         debug: function (m) {
           if (/^registering /.test(m)) return;
+          // race lab owns the aio-loop folding + per-attempt accounting
+          if (window.Race && Race.debug(m)) return;
           // the aio loop prints 6 lines x 128; fold them into one summary
           if (lap && /^(Attempt AIO double free race|client_sock|connected_sock|aio_ids|poll_err|tcp_state|race_errs)/.test(m)) {
             try {
@@ -501,7 +510,11 @@
         // 'src/wobkot/thread.js' exactly once.
         window.load_script = function (src) {
           var p = loadScript(new URL(String(src), ROOT).href);
-          if (/thread\.js/.test(String(src))) return p.then(installThreadProbe);
+          if (/thread\.js/.test(String(src))) {
+            return p.then(function () {
+              if (window.Race) Race.hookThread(); else installThreadProbe();
+            });
+          }
           return p;
         };
 
@@ -538,10 +551,17 @@
         installLapseWorker();
         if (!window.__lapseWorker) throw new Error("no worker support for lapse on this browser");
         patchImpl14();
-        installLapseProbe();
         mark(6, "busy", "lapse");
         log("[6/7] loading lapse.js (aio/ipv6 chain)");
         await loadScript(ORIGIN + "lapse.js");
+        // lapse republishes fn.aio_multi_* at top level, so the race lab must
+        // wrap the table after the script lands and before exploit_main()
+        if (window.Race) {
+          Race.install({ mode: raceMode, log: log });
+        } else {
+          log("    race lab missing (js/race.js did not load) — plain probe only", "bad");
+          installLapseProbe();
+        }
         log("[6/7] exploit_main() — lapse ...");
         log("    this is a different kernel bug; it may be patched on 14.04", "cand");
         log("    struct offsets (pid/filedesc) come from the shared table, not a 14.04 dump;", "cand");
@@ -674,6 +694,12 @@
       }
 
       /* ---------- lapse retry (button) ---------- */
+      var raceMode = "control";
+      function raceReport() {
+        if (window.Race) Race.report(log);
+        else lapseSummary();
+      }
+
       var lapseTried = false;
       async function startLapse() {
         if (lapseTried) {
@@ -692,14 +718,16 @@
         try {
           mark(1, "ok"); mark(2, "ok"); mark(3, "ok");
           mark(4, "ok"); mark(5, "bad", "no apm");
+          raceMode = ($("strategy") && $("strategy").value) || "control";
+          log("    race lab mode: " + raceMode, "cand");
           await runLapse();
-          lapseSummary();
+          raceReport();
           chainDone();
         } catch (err) {
           var msg = String((err && err.message) || err);
           log("");
           log("RESULT: lapse stopped — " + msg, "bad");
-          lapseSummary();
+          raceReport();
           if (err && err.stack) {
             var st = String(err.stack).split("\n")[0];
             if (st && st !== msg) log("    at " + st, "cand");
@@ -800,10 +828,23 @@
         statusEl.className = "status busy";
       }
 
+      function fillStrategies() {
+        var sel = $("strategy");
+        if (!sel || !window.Race) return;
+        sel.innerHTML = "";
+        Object.keys(Race.modes).forEach(function (k) {
+          var o = document.createElement("option");
+          o.value = k; o.textContent = Race.modes[k].label;
+          sel.appendChild(o);
+        });
+        sel.value = "control";
+      }
+
       var fw = detect();
       var label = fw ? fw.major + "." + fw.minor.toString(16).padStart(2, "0") : null;
       resetStages();
       setMode("locked");
+      fillStrategies();
 
       if (!fw) {
         $("fwline").textContent = "not a PS4";

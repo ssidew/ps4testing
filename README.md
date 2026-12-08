@@ -24,12 +24,19 @@ stages the HEN ELF and issues the ring0 jump.
 ## Files
 
 - `index.html`, `style.css` — the launcher
+- `kern.html` — console-facing kernel step: core modules, device check, then the
+  afterglow or lapse chain, with the race lab wired in
+- `probe.html` — userland JSC-stage probe (7 instrumented stages, no kernel code)
 - `js/app.js` — chain wiring, UI
 - `js/browser.js` — webkit stage + native bridge (device ioctl / mmap trampolines)
 - `js/physhm.js` — the dmem0 retarget primitive, physical R/W
 - `js/offsets.js` — per-firmware constants (all FILL)
 - `js/kernel.js` — kernel R/W, base recovery, cred patch, protections off
 - `js/loader.js` — ELF parse/stage, jump stub
+- `js/race.js` — lapse race lab: per-attempt accounting for the aio/ipv6 race,
+  errno calibration, worker-delay and `sched_yield` sweeps
+- `GUESSES.md` — the rung ladder, including the decoded 14.04 race evidence
+- `DEPLOY.md` — Pages deployment, token setup, verification, rollback
 
 ## What is fixed vs. what you fill
 
@@ -47,13 +54,25 @@ the ioctl numbers against the dmem0 `cdevsw` entry for your build. Once the
 Any static host. GitHub Pages: push the folder contents to the repo root, enable
 Pages, browse `https://<user>.github.io/<repo>/` on the PS4.
 
+One command for this folder:
+
+```powershell
+.\deploy.ps1 -DryRun      # show the diff
+.\deploy.ps1              # push to ssidew/ps4testing@main
+```
+
+Needs a PAT in `$env:GH_TOKEN` (Contents: Read and write). Full steps, token
+setup, verification and rollback: `DEPLOY.md`.
+
 Serve locally:
 
 ```powershell
-python -m http.server 8080 --directory ps4-jb
+.\serve.ps1               # prints the LAN URL for the console
 ```
 
-Then open `http://<pc-ip>:8080/` in the PS4 browser.
+Then open `http://<pc-ip>:8080/kern.html` in the PS4 browser. The console still
+needs internet access — `kern.html` loads the chain modules from
+`https://webkitty.arabpixel.net/src/wobkot/`.
 
 ## Payloads
 

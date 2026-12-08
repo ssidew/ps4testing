@@ -107,3 +107,99 @@ After each run, the useful facts are only:
 3. for rung 2/3: whether the console panicked or the tab just errored.
 
 That is enough to pick the next rung without guessing.
+
+---
+
+## Rung 4 — the aio race gate (14.04 evidence, decoded)
+
+The first lapse run on this console ended at:
+
+```
+Attempt AIO double free race...        x128
+poll_err: 0x00020003                   x125     <-- outs[0]
+delete_ret: 0x0                        x125
+preclose_poll: 0x4                     x125
+tcp_state: 5 (CLOSE_WAIT)              x125
+poll_err: 0x00010004 / delete_ret: 0x4 x3
+worker aio_multi_delete: min 1 / med 1 / max 6 ms
+close(): 423 calls, 0-5 ms
+RESULT: lapse stopped -- AIO double free failed !!
+```
+
+### What the slots actually are
+
+`lapse.js` reads one `Uint32Array` named `outs`, written from three places:
+
+| slot | written by | notes |
+|---|---|---|
+| `outs[0]` | the **pre-close** `process_aio(AIO_OP_CANCEL \| AIO_OP_POLL)` forwarding poll (128 ids, base address) | lapse never clears it |
+| `outs[1]` | the **race** poll (main thread) and the worker's `aio_multi_delete` -- both are handed `outs.buffer.data().add(4)` | last writer wins |
+| `outs[0]` again | the **post-gate** `process_aio(AIO_OP_DELETE, aio_ids, which_req)` -- one id | this overwrites the stale value |
+
+```js
+if (outs[0] !== SCE_KERNEL_ERROR_ESRCH && tcp_state !== TCPS_ESTABLISHED) {
+  process_aio(AIO_OP_DELETE, aio_ids, which_req);   // second delete, writes outs[0]
+  won_race = true;
+}
+...
+const race_errs = outs.slice(0, 2);      // [delete #2 result, race slot]
+if (race_errs.every(v => v === 0)) { /* real win */ }
+```
+
+So the gate compares the **stale forwarding slot**, and the verify reads two
+different facts: `outs[0]` = did the second delete succeed (the double free),
+`outs[1]` = did the main thread's poll reach the request before the worker
+deleted it.
+
+On 14.02 the forwarding poll leaves `outs[0] = 0`, so the gate reduces to
+"`tcp_state` moved off ESTABLISHED" and both verify terms are real results.
+
+On 14.04 the same forwarding poll leaves `outs[0] = 0x00020003`. Because the gate
+is `!==` against `0x80020003`, the stale value **passes**, for entirely the wrong
+reason: the sign bit is missing from this kernel's errno, not because anything
+was freed. So on this console the gate is not the useful filter it was designed
+to be -- it lets through attempts where the race was lost. The verify still
+catches those, which is why the log ends at `AIO double free failed !!` instead
+of a panic.
+
+### Which half failed -- the thing the last log could not answer
+
+The previous probe printed `outs[0]` at `poll_err` time. At that moment `outs[0]`
+is still the stale forwarding value, so every attempt looked identical
+(`0x00020003`) no matter what the race actually did. `delete_ret: 0x0` was
+`outs[1]`, the race slot.
+
+`js/race.js` now records the two verify terms separately, at the moment they are
+written:
+
+| column | read where | means |
+|---|---|---|
+| `poll` | right after the race poll | `0` = main thread reached the req while it was alive; `ESRCH` = worker deleted first |
+| `gate` | did a single-id delete run on the main thread | `blocked` = the gate rejected the attempt before any delete |
+| `del2` | `outs[0]` right after that delete | `0` = the second delete succeeded -> double free |
+| `slot` | `outs[1]` at the same instant | `0` = the race condition the chain wants |
+
+A win needs `del2 == 0 && slot == 0`. Anything else names the broken half.
+
+### Why the errno form is not the fix
+
+Translating `0x00020003 -> 0x80020003` would make the gate *reject* every
+attempt (`=== SCE_KERNEL_ERROR_ESRCH` for a value that is not an error at all).
+Mode `shim` can do it anyway, because it is the honest way to test whether the
+gate is the blocker: with the shim on, `gate=blocked` rows disappear and the
+`del2`/`slot` columns are unchanged.
+
+### Rungs
+
+| rung | mode | what a reading means |
+|---|---|---|
+| A | `control` | the truth with nothing touched. If `poll==0` on most attempts but `del2 != 0`, the race is won at the poll and lost in the gap after it |
+| B | `shim` | same table with the gate forced open. Identical `del2`/`slot` columns mean the gate was never the blocker |
+| C | `timing` / `timing2` | the worker starts its delete later. If `del2==0` appears, the gap between poll and delete was the problem |
+| D | `yields` | `sched_yield` 0/1/3. Yield 0 is the tightest main-thread path; a rising `poll==ESRCH` count with more yields confirms the yield count is a real knob |
+| E | past the loop | `find_rthdr_twins` / `leak_kaddrs` / `make_karw` run. From here every stop is a **14.04 offset** question, not timing |
+
+Rung E is the interesting one: those three functions are `kaddrs`-dependent
+(`k_evf_cv_desc`, `k_filedesc_ofiles`, `k_pid`). If the race clears and the chain
+dies inside `find_rthdr_twins`, the failure names the table entry to port.
+
