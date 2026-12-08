@@ -1,0 +1,433 @@
+<!doctype html>
+<html class="landing" lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>ps4 · dmem mapper</title>
+    <link rel="stylesheet" href="style.css" />
+    <style>
+      .stage { display:flex; justify-content:space-between; gap:10px; font:11px/1.7 var(--mono); color:var(--dim); border-bottom:1px solid var(--line); padding:2px 0; }
+      .stage b { color:var(--fg); font-weight:400; }
+      .ok { color:var(--ok); } .bad { color:var(--err); } .wait { color:var(--dim); } .cand { color:var(--busy); }
+      #log { max-height: 320px; }
+      .row2 { display:flex; gap:8px; }
+      .row2 .btn { flex:1; }
+      .warn { font:11px/1.6 var(--mono); color:var(--err); margin-top:10px; }
+      .prev { font:11px/1.5 var(--mono); color:var(--dim); margin-top:10px; }
+      .btn2 { width:100%; margin-top:8px; }
+    </style>
+  </head>
+  <body>
+    <div id="brand">
+      <b>dmem mapper</b>
+      <span class="credit">read-only · crash-resilient</span>
+    </div>
+
+    <div class="shell">
+      <main class="panel">
+        <p class="lede">read physical memory through <strong>/dev/dmem0</strong></p>
+
+        <div class="field"><span>firmware</span><b id="fwline">detecting…</b></div>
+
+        <div id="stages" style="margin:10px 0 12px;"></div>
+
+        <div class="row2">
+          <button class="btn" id="run" type="button">run mapper</button>
+          <button class="btn" id="copy" type="button">copy log</button>
+        </div>
+
+        <button class="btn btn2" id="scan" type="button">scan RAM for kernel (0 → 1 GiB)</button>
+
+        <p class="status" id="status">idle</p>
+        <pre class="log" id="log"></pre>
+
+        <p class="warn">PROT_READ only. no writes, no ioctls. every step is saved before the risky read, and the scan resumes where it stopped after a crash.</p>
+
+        <div id="prev" class="prev"></div>
+
+        <a href="./" style="display:block;text-align:center;margin-top:8px;font:11px/1 var(--mono);color:var(--dim);text-decoration:none;">← launcher</a>
+      </main>
+    </div>
+
+    <script>
+    (function () {
+      "use strict";
+
+      var ORIGIN = "https://webkitty.arabpixel.net/src/wobkot/";
+      var SCRIPTS = ["misc.js", "ps4/impl.js", "userland.js"];
+      var SAVE_KEY = "dmem_map_v2", SCAN_KEY = "dmem_scan_v2";
+
+      var $ = function (id) { return document.getElementById(id); };
+      var logEl = $("log"), statusEl = $("status"), stagesEl = $("stages");
+      var lines = [], results = [];
+
+      function log(msg, cls) {
+        lines.push(msg);
+        var d = document.createElement("div");
+        d.textContent = msg;
+        if (cls) d.className = cls;
+        logEl.appendChild(d);
+        logEl.scrollTop = logEl.scrollHeight;
+      }
+      function save(key, stageName) {
+        try {
+          localStorage.setItem(key || SAVE_KEY, JSON.stringify({
+            when: new Date().toISOString(), fw: label, stage: stageName,
+            lines: lines.slice(-150), results: results
+          }));
+        } catch (e) {}
+      }
+
+      var STAGES = [
+        "load chain modules", "arw.init()", "rop.init() + syscalls",
+        "open flags matrix", "fcntl / read", "mmap physical sweep (read-only)"
+      ];
+      function resetStages() {
+        stagesEl.innerHTML = "";
+        STAGES.forEach(function (name, i) {
+          var row = document.createElement("div");
+          row.className = "stage";
+          row.id = "s" + (i + 1);
+          row.innerHTML = '<b>' + (i + 1) + ". " + name + '</b><span class="wait">waiting</span>';
+          stagesEl.appendChild(row);
+        });
+      }
+      function mark(n, state, text) {
+        var row = $("s" + n);
+        if (!row) return;
+        var span = row.querySelector("span");
+        span.className = state;
+        span.textContent = text || (state === "ok" ? "ok" : state === "bad" ? "FAILED" : "waiting");
+      }
+
+      window.logger = {
+        verbose: true, init: function () {},
+        info: function (m) { log("    " + m); },
+        error: function (m) { log("    [-] " + m, "bad"); },
+        debug: function () {}
+      };
+
+      function loadScript(src) {
+        return new Promise(function (res, rej) {
+          var s = document.createElement("script");
+          s.src = src; s.async = false;
+          s.onload = function () { res(); };
+          s.onerror = function () { rej(new Error("could not load " + src)); };
+          document.head.appendChild(s);
+        });
+      }
+
+      function detect() {
+        var ua = navigator.userAgent || "";
+        if (!/PlayStation 4/.test(ua)) return null;
+        var m = /PlayStation\s+4\/(\d+)\.(\d+)/.exec(ua);
+        if (!m) return null;
+        return { major: parseInt(m[1], 10), minor: parseInt(m[2], 16) };
+      }
+
+      var O_RDONLY = 0x0, O_RDWR = 0x2;
+      var PROT_READ = 0x1, MAP_SHARED = 0x1;
+      var F_GETFL = 3, PAGE = 0x4000;
+
+      // PS4 RAM lives low; MMIO starts far higher. keep offsets inside RAM.
+      var OFFSETS = [0x0, 0x4000, 0x100000, 0x200000, 0x800000, 0x1000000, 0x2000000, 0x4000000];
+      var SCAN_END = 0x40000000, SCAN_STEP = 0x200000, SCAN_BATCH = 512;
+
+      function hex32(v) { return "0x" + (v >>> 0).toString(16); }
+      function errText() {
+        try { return errno() + " " + strerror(); } catch (x) { return "?"; }
+      }
+      function isFail(fd) { return typeof fd !== "number" || fd < 0; }
+      function bytesHex(addr, len) {
+        var u8 = new Uint8Array(ArrayBuffer.from(addr, len));
+        return Array.prototype.map.call(u8, function (b) { return b.toString(16).padStart(2, "0"); }).join(" ");
+      }
+
+      function probeDmem() {
+        var readWorks = false, mmapWorks = false;
+
+        function tryDev(dev, flags, tag) {
+          var fd = -1;
+          try { fd = fn.open.invoke(dev, flags, 0); }
+          catch (e) { log("    " + tag + " " + dev + " threw: " + e.message, "bad"); return -1; }
+          var mode = flags === O_RDONLY ? "O_RDONLY" : "O_RDWR";
+          if (isFail(fd)) log("    " + tag + " " + dev + " " + mode + " -> -1 (errno " + errText() + ")", "bad");
+          else log("    " + tag + " " + dev + " " + mode + " -> fd " + fd, "ok");
+          return fd;
+        }
+
+        mark(4, "busy", "running");
+        var ctl = tryDev("/dev/null", O_RDONLY, "control");
+        var ro = tryDev("/dev/dmem0", O_RDONLY, "probe  ");
+        var rw = tryDev("/dev/dmem0", O_RDWR, "probe  ");
+        var d1 = tryDev("/dev/dmem1", O_RDONLY, "probe  ");
+        results.push({ probe: "open", ctl: ctl, ro: ro, rw: rw, d1: d1 });
+        mark(4, isFail(ro) && isFail(rw) ? "bad" : "ok", isFail(ro) && isFail(rw) ? "denied" : "allowed");
+        if (isFail(ctl)) log("    WARNING: even /dev/null failed — syscall plumbing is wrong, ignore the dmem result", "bad");
+        save(SAVE_KEY, "open");
+
+        var fd = !isFail(rw) ? rw : (!isFail(ro) ? ro : d1);
+
+        mark(5, "busy", "running");
+        if (isFail(fd)) {
+          mark(5, "bad", "no fd"); mark(6, "bad", "no fd");
+          log("    skipped: no usable fd", "bad");
+        } else {
+          try { log("    fcntl(F_GETFL) -> " + hex32(fn.fcntl.invoke(fd, F_GETFL, 0))); }
+          catch (e) { log("    fcntl threw: " + e.message, "bad"); }
+
+          save(SAVE_KEY, "before-read");
+          try {
+            var buf = mem.alloc(16);
+            var n = fn.read.invoke(fd, buf, 16);
+            if (n && n.eq && n.eq(-1)) log("    read(fd, 16) -> -1  errno " + errText(), "bad");
+            else {
+              var got = (n && typeof n.i === "number") ? n.i : 0;
+              log("    read(fd, 16) -> " + got + " bytes", got > 0 ? "ok" : "bad");
+              if (got > 0) { log("    " + bytesHex(buf, Math.min(got, 16)), "ok"); readWorks = true; }
+            }
+          } catch (e) { log("    read threw: " + e.message, "bad"); }
+          mark(5, readWorks ? "ok" : "bad", readWorks ? "read ok" : "no read");
+
+          mark(6, "busy", "running");
+          for (var i = 0; i < OFFSETS.length; i++) {
+            var off = OFFSETS[i], addr = null;
+            save(SAVE_KEY, "before-mmap:" + hex32(off));
+            try { addr = fn.mmap.invoke(0, PAGE, PROT_READ, MAP_SHARED, fd, off); }
+            catch (e) { log("    mmap(off=" + hex32(off) + ") threw: " + e.message, "bad"); continue; }
+            if (!addr || addr.eq(-1)) {
+              log("    mmap(off=" + hex32(off) + ") -> MAP_FAILED  errno " + errText(), "bad");
+              results.push({ probe: "mmap", off: hex32(off), ok: false });
+              continue;
+            }
+            log("    mmap(off=" + hex32(off) + ") -> " + addr, "ok");
+            save(SAVE_KEY, "before-peek:" + hex32(off));
+            var peek = null;
+            try { peek = bytesHex(addr, 16); } catch (e) { peek = "threw: " + e.message; }
+            var okPeek = peek.indexOf("threw") !== 0;
+            log("      phys@" + hex32(off) + " = " + peek, okPeek ? "ok" : "bad");
+            results.push({ probe: "mmap", off: hex32(off), ok: true, bytes: peek });
+            try { fn.munmap.invoke(addr, PAGE); } catch (e) {}
+            if (okPeek) mmapWorks = true;
+          }
+          mark(6, mmapWorks ? "ok" : "bad", mmapWorks ? "mapped" : "no map");
+        }
+
+        if (!isFail(fd)) { try { fn.close.invoke(fd); } catch (e) {} }
+
+        log("");
+        if (mmapWorks) {
+          log("VERDICT: physical memory is READABLE from userland.", "ok");
+          log("read half of the dmem primitive confirmed — no kernel bug needed for it.", "ok");
+          log("now press 'scan RAM for kernel' to locate the image.", "ok");
+          statusEl.textContent = "phys read";
+          statusEl.className = "status ok";
+        } else if (readWorks) {
+          log("VERDICT: readable via read(), mmap blocked.", "ok");
+          statusEl.textContent = "read only";
+          statusEl.className = "status ok";
+        } else if (isFail(ro) && isFail(rw)) {
+          log("VERDICT: dmem0 denied to this process — claim not reproduced on " + label + ".", "bad");
+          statusEl.textContent = "denied";
+          statusEl.className = "status err";
+        } else {
+          log("VERDICT: open allowed, no read path. report the log.", "bad");
+          statusEl.textContent = "open only";
+          statusEl.className = "status err";
+        }
+        save(SAVE_KEY, "done");
+      }
+
+      /* ---------- resumable read-only RAM scan ---------- */
+      function scanRam(fd) {
+        var start = 0, hits = 0;
+        try {
+          var s = JSON.parse(localStorage.getItem(SCAN_KEY) || "null");
+          if (s && typeof s.next === "number" && s.next > 0 && s.next < SCAN_END) {
+            start = s.next;
+            log("resuming scan at " + hex32(start) + " (previous run stopped there)", "cand");
+          }
+        } catch (e) {}
+
+        log("scanning " + hex32(start) + " .. " + hex32(SCAN_END) + " step " + hex32(SCAN_STEP) + ", read-only");
+
+        for (var off = start; off < SCAN_END; off += SCAN_STEP) {
+          if (off !== start && ((off - start) % (SCAN_STEP * 64)) === 0) {
+            var pct = Math.floor(((off - start) / (SCAN_END - start)) * 100);
+            log("    " + pct + "% at " + hex32(off));
+          }
+          try { localStorage.setItem(SCAN_KEY, JSON.stringify({ next: off, hits: hits })); } catch (e) {}
+
+          var addr = null;
+          try { addr = fn.mmap.invoke(0, PAGE, PROT_READ, MAP_SHARED, fd, off); }
+          catch (e) { continue; }
+          if (!addr || addr.eq(-1)) continue;
+
+          var hex = null;
+          try { hex = bytesHex(addr, 32); } catch (e) { hex = null; }
+          try { fn.munmap.invoke(addr, PAGE); } catch (e) {}
+          if (!hex) continue;
+
+          var elf = hex.indexOf("7f 45 4c 46") === 0;
+          var txt = hex.replace(/ /g, "");
+          var ascii = "";
+          for (var i = 0; i < txt.length; i += 2) {
+            var c = parseInt(txt.substr(i, 2), 16);
+            ascii += (c >= 32 && c < 127) ? String.fromCharCode(c) : ".";
+          }
+          var marker = /FreeBSD|Sony|MACH|SCE/i.test(ascii);
+
+          if (elf || marker) {
+            hits++;
+            log("HIT " + hex32(off) + (elf ? " ELF" : "") + (marker ? " '" + ascii + "'" : ""), "ok");
+            log("    " + hex, "ok");
+            results.push({ probe: "scan", off: hex32(off), elf: elf, ascii: ascii, hex: hex });
+            save(SCAN_KEY, "hit:" + hex32(off));
+            if (hits >= 8) { log("stopping after 8 hits"); break; }
+          }
+        }
+
+        try { localStorage.removeItem(SCAN_KEY); } catch (e) {}
+        log("");
+        log("scan finished, " + hits + " hit(s)", hits ? "ok" : "bad");
+        save(SAVE_KEY, "scan-done");
+        statusEl.textContent = hits ? "kernel candidate" : "no hits";
+        statusEl.className = hits ? "status ok" : "status err";
+      }
+
+      /* ---------- chain bootstrap (shared by both buttons) ---------- */
+      var chainReady = null;
+      function ensureChain() {
+        if (chainReady) return chainReady;
+        var chain = Promise.resolve();
+        SCRIPTS.forEach(function (name) {
+          chain = chain.then(function () { return loadScript(ORIGIN + name); });
+        });
+        chainReady = chain.then(function () {
+          mark(1, "ok");
+          log("[1/6] chain modules loaded", "ok");
+          version.init();
+          log("    firmware " + version + " from UA");
+
+          mark(2, "busy", "running");
+          arw.init();
+          mark(2, "ok");
+          log("[2/6] arw.init() — primitive established", "ok");
+
+          mark(3, "busy", "running");
+          rop.init();
+          fn.open = new NativeFunction(0x5, "number");
+          fn.close = new NativeFunction(0x6, "number");
+          fn.mmap = new NativeFunction(0x1dd, "bint");
+          fn.munmap = new NativeFunction(0x49, "number");
+          fn.fcntl = new NativeFunction(0x5c, "number");
+          fn.read = new NativeFunction(0x3, "bint");
+          mark(3, "ok");
+          log("[3/6] rop.init() — bases + syscalls ready", "ok");
+          log("");
+          return true;
+        }).catch(function (err) {
+          chainReady = null;
+          throw err;
+        });
+        return chainReady;
+      }
+
+      function beginWork(labelText) {
+        logEl.textContent = "";
+        lines = []; results = [];
+        resetStages();
+        statusEl.textContent = labelText;
+        statusEl.className = "status busy";
+      }
+
+      /* ---------- UI ---------- */
+      var fw = detect();
+      var label = fw ? fw.major + "." + fw.minor.toString(16).padStart(2, "0") : null;
+      resetStages();
+
+      if (!fw) {
+        $("fwline").textContent = "not a PS4";
+        log("detected pc!");
+        statusEl.textContent = "pc";
+        statusEl.className = "status err";
+      } else {
+        $("fwline").innerHTML = "<span class='ok'>" + label + "</span>";
+      }
+
+      (function restore() {
+        try {
+          var raw = localStorage.getItem(SAVE_KEY);
+          if (!raw) return;
+          var p = JSON.parse(raw);
+          var box = document.createElement("div");
+          box.innerHTML = "last run " + p.when + " (fw " + p.fw + ", stage <b>" + p.stage + "</b>) — " +
+            (p.results || []).length + " results";
+          var btn = document.createElement("button");
+          btn.className = "btn"; btn.type = "button";
+          btn.textContent = "show last log"; btn.style.marginTop = "6px";
+          btn.addEventListener("click", function () {
+            logEl.textContent = ""; lines = [];
+            (p.lines || []).forEach(function (l) { log(l); });
+          });
+          $("prev").appendChild(box);
+          $("prev").appendChild(btn);
+        } catch (e) {}
+      })();
+
+      $("run").addEventListener("click", function () {
+        if (!fw) return;
+        beginWork("loading");
+        ensureChain().then(function () {
+          probeDmem();
+        }).catch(function (err) {
+          log(""); log("RESULT: stopped — " + err.message, "bad");
+          save(SAVE_KEY, "error");
+          statusEl.textContent = "stopped";
+          statusEl.className = "status err";
+        });
+      });
+
+      $("scan").addEventListener("click", function () {
+        if (!fw) return;
+        beginWork("loading");
+        ensureChain().then(function () {
+          var fd = -1;
+          try { fd = fn.open.invoke("/dev/dmem0", O_RDONLY, 0); }
+          catch (e) { log("scan open threw: " + e.message, "bad"); }
+          if (isFail(fd)) {
+            log("scan aborted: /dev/dmem0 not openable (errno " + errText() + ")", "bad");
+            statusEl.textContent = "denied";
+            statusEl.className = "status err";
+            return;
+          }
+          scanRam(fd);
+          try { fn.close.invoke(fd); } catch (e) {}
+        }).catch(function (err) {
+          log(""); log("RESULT: stopped — " + err.message, "bad");
+          save(SAVE_KEY, "error");
+          statusEl.textContent = "stopped";
+          statusEl.className = "status err";
+        });
+      });
+
+      $("copy").addEventListener("click", function () {
+        var text = lines.join("\n");
+        function fallback() {
+          var ta = document.createElement("textarea");
+          ta.value = text;
+          document.body.appendChild(ta); ta.select();
+          try { document.execCommand("copy"); } catch (e) {}
+          document.body.removeChild(ta);
+        }
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).catch(fallback);
+        } else fallback();
+        statusEl.textContent = "log copied";
+      });
+
+      try { window.__dmemProbe = probeDmem; window.__dmemScan = scanRam; } catch (e) {}
+    })();
+    </script>
+  </body>
+</html>
