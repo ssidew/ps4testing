@@ -25,8 +25,11 @@ $env:GIT_ASKPASS = "echo"
 
 $src = $PSScriptRoot
 
-# What ships. AGENTS.md, port/, this script and serve.ps1 stay local.
-$include = @("*.html", "style.css", "README.md", "GUESSES.md", "js/*.js", "payload/*")
+# What ships. AGENTS.md and port/ stay local. The deploy/serve scripts and
+# DEPLOY.md ship too -- they are the repo's own docs, and a wipe that drops
+# them makes the next clone a surprise.
+$include = @("*.html", "style.css", "README.md", "GUESSES.md", "DEPLOY.md",
+             "deploy.ps1", "serve.ps1", "js/*.js", "payload/*")
 
 function Say($m, $cls) {
   $color = switch ($cls) { "ok" { "Green" } "bad" { "Red" } "warn" { "Yellow" } default { "Gray" } }

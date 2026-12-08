@@ -6,29 +6,27 @@
  *
  * WHAT LAPSE ACTUALLY MEASURES
  * ----------------------------
- * One Uint32Array named `outs`, read from three places:
+ * `process_aio(op, ids, offset, count)` writes every result through
+ * `outs.buffer.data()` -- outs[0] -- whatever the op or the id offset is.
+ * The worker is the only writer of outs[1], because lapse hands it
+ * `outs.buffer.data().add(4)`.
  *
- *   outs[0]  the pre-close process_aio(AIO_OP_CANCEL | AIO_OP_POLL) forwarding
- *            poll. 128 ids, base address. lapse never clears it.
- *   outs[1]  the race slot. `outs.buffer.data().add(4)` is handed to the worker,
- *            and the main thread's race poll writes through the same address.
+ *   count 3  cancel|poll   before the close   -> outs[0]
+ *   count 1  poll          after the close    -> outs[0]   (the gate reads this)
+ *   count 1  delete        behind the gate    -> outs[0]   (race_errs[0])
+ *   worker   delete        its own context    -> outs[1]   (race_errs[1])
  *
- *     race poll -> outs[1]     0 == the request was still alive: main won
- *                              ESRCH == the worker's delete already landed
- *     gate      -> outs[0]     stale, compared against 0x80020003
- *     delete #2 -> outs[0]     the gate's delete, return value overwrites it
- *     verify    -> outs[0..1]  every(v === 0)
+ * The gate is
  *
- * So a win is two facts, and they are separable:
+ *   if (outs[0] !== 0x80020003 && tcp_state !== 4) { delete(ids, 1); won = true }
  *
- *   outs[0] === 0   the gate's second delete succeeded -> the object was freed
- *                   twice, which is the bug
- *   outs[1] === 0   the main thread's poll reached the request before the
- *                   worker deleted it
+ * so a win needs the single-id poll to come back with the request still there,
+ * the socket to have moved off ESTABLISHED, and then both deletes to return 0.
  *
- * This lab records both at the moment they happen and prints which one failed.
- * That is the difference between "race lost" and "race won, verify still fails",
- * and the earlier probe could not tell them apart.
+ * The 14.04 log reads: poll == ESRCH on every attempt, gate blocked, nothing
+ * deleted twice. The worker is pinned to MAIN_CORE at RTP and one sched_yield
+ * before the poll is enough to let it finish first, every time. Skip that yield
+ * and the poll runs against a live request.
  *
  * Public API (window.Race):
  *   Race.install({ mode, log })   capture the table, calibrate, wrap
@@ -100,6 +98,18 @@
     if (base === 0x80010000) return "SCE_" + name + " [base 0x8001]";
     if (v < 0x10000) return name + " [" + v + "]";
     return "raw " + name;
+  }
+
+  /* a poll slot is not always an errno: 3 and 4 are aio states here
+   * (AIO_STATE_COMPLETE / AIO_STATE_ABORTED), so name them as states */
+  var AIO_STATE = { 0: "alive/0", 1: "state 1", 2: "state 2", 3: "COMPLETE", 4: "ABORTED" };
+
+  function pollName(v) {
+    if (v === null || v === undefined) return "?";
+    v = u32(v);
+    if (isErr(v, 3)) return decode(v);
+    if (v < 8) return AIO_STATE[v] + " (" + v + ")";
+    return decode(v);
   }
 
   /* ------------------------------------------------------------------ */
@@ -177,11 +187,14 @@
   function nextRow() {
     var r = {
       n: S.rows.length + 1,
-      poll: null,    // race poll -> outs[1]
-      pre: null,     // outs[0] before the race (stale forwarding value)
+      poll: null,    // outs[0] right after the single-id race poll
+      plog: null,    // outs[0] as lapse itself logged it (`poll_err:`)
+      pre: null,     // outs[0] from the pre-close cancel|poll
       gate: false,   // did lapse reach the second delete?
-      del2: null,    // second delete return -> outs[0] at verify time
-      slot: null,    // outs[1] at verify time
+      del2: null,    // outs[0] right after the gate's delete  (race_errs[0])
+      slot: null,    // outs[1] right after the gate's delete
+      fin0: null,    // outs[0] at `race_errs:` -- after `await race_task`
+      fin1: null,    // outs[1] at `race_errs:` -- the worker's own result
       tcp: null, spin: null, work: null, yields: null
     };
     S.rows.push(r);
@@ -259,12 +272,13 @@
 
   /* ------------------------------------------------------------------ */
   var MODES = {
-    control: { label: "control -- 14.02 order, measure only",      spin: [0],                 yields: [1],       shim: false },
-    timing:  { label: "worker delay 0/40/150/500 us",              spin: [0, 40, 150, 500],   yields: [1],       shim: false },
-    timing2: { label: "worker delay 1/3/10 ms",                    spin: [1000, 3000, 10000], yields: [1],       shim: false },
-    yields:  { label: "sched_yield 0/1/3",                         spin: [0],                 yields: [0, 1, 3], shim: false },
-    both:    { label: "delay 150/500 us + yield 0/1",              spin: [150, 500],          yields: [0, 1],    shim: false },
-    shim:    { label: "zero the stale gate slot",                  spin: [0],                 yields: [1],       shim: true  }
+    control: { label: "control -- 14.02 order, measure only",       spin: [0],                 yields: [1],       shim: false },
+    noyield: { label: "skip sched_yield (poll runs first)",         spin: [0],                 yields: [0],       shim: false },
+    shim:    { label: "force the gate open (outs[0]=0)",             spin: [0],                 yields: [1],       shim: true  },
+    timing:  { label: "worker delay 0/40/150/500 us",               spin: [0, 40, 150, 500],   yields: [1],       shim: false },
+    timing2: { label: "worker delay 1/3/10 ms",                     spin: [1000, 3000, 10000], yields: [1],       shim: false },
+    yields:  { label: "sched_yield 0/1/3",                          spin: [0],                 yields: [0, 1, 3], shim: false },
+    both:    { label: "delay 150/500 us + yield 0/1",               spin: [150, 500],          yields: [0, 1],    shim: false }
   };
 
   function install(opts) {
@@ -295,7 +309,7 @@
       var ok = wrap(name, function (real, args) {
         var count = u32(args[1]) || 1, outsAddr = args[2];
         var ret = callReal(real, args);
-        if (name === "aio_multi_poll") onPoll(outsAddr);
+        if (name === "aio_multi_poll") onPoll(count, outsAddr);
         if (name === "aio_multi_delete") onDelete(count, outsAddr, ret);
         record(name, count, ret, outsAddr);
         return ret;
@@ -311,12 +325,13 @@
       return r;
     });
 
-    /* sched_yield(): the main thread's last action before the poll, so the
-     * yield count is the cheapest knob on who reaches the object first. */
+    /* sched_yield() is the main thread handing the core to the worker, which
+     * is pinned to that same core at RTP. One yield is enough to let the
+     * worker delete before the poll; zero means the poll runs untouched. */
     wrap("sched_yield", function (real, args) {
       var n = S.yields[tick() % S.yields.length];
-      var r = callReal(real, args);
-      for (var i = 1; i < n; i++) r = callReal(real, args);
+      var r = 0;
+      for (var i = 0; i < n; i++) r = callReal(real, args);
       var rw = row();
       if (rw) rw.yields = n;
       return r;
@@ -361,40 +376,45 @@
     return true;
   }
 
-  /* The forwarding poll is the first one lapse makes: it writes outs[0] and
-   * leaves it there. Every later single-id poll is the race poll at outs[1]. */
-  function onPoll(outsAddr) {
-    if (S.outsBase === null) {
-      S.outsBase = outsAddr;
-      S.forward = readU32(outsAddr, 0);
-      if (S.forward === null) S.forward = globalOuts(0);
-      var r0 = row();
-      if (r0 && r0.pre === null) r0.pre = S.forward;
-      return;
-    }
+  /* process_aio() always writes through `outs.buffer.data()`, which is outs[0],
+   * whatever the op or the id offset. So every main-thread result lands in the
+   * same slot and is told apart by the request count:
+   *
+   *   count 3   `AIO_OP_CANCEL | AIO_OP_POLL` before the close -> pre
+   *   count 1   `AIO_OP_POLL` after the close                    -> poll (the gate reads this)
+   *   count 1   `AIO_OP_DELETE` behind the gate                  -> del2
+   *   count 3   the trailing `AIO_OP_DELETE` cleanup
+   *
+   * The worker is the only writer of outs[1], because lapse hands it
+   * `outs.buffer.data().add(4)`. */
+  function onPoll(count, outsAddr) {
+    var v = readU32(outsAddr, 0);
+    if (v === null) v = globalOuts(0);
     var r = row();
-    if (outsAddr === S.outsBase && r && r.pre === null) {
-      r.pre = readU32(outsAddr, 0);
+    if (!r) return;
+
+    if (count !== 1) {
+      S.forward = v;
+      if (r.pre === null) r.pre = v;
       return;
     }
-    if (outsAddr === S.outsBase + 4 && r && r.poll === null) {
-      var v = readU32(outsAddr, 0);
-      r.poll = v === null ? globalOuts(1) : v;
-      if (S.shim) writeU32(S.outsBase, 0, 0);
-    }
+
+    r.poll = v;
+    if (S.shim && v !== null) writeU32(S.outsBase === null ? outsAddr : S.outsBase, 0, 0);
   }
 
   /* The only single-id delete on the main thread is lapse's post-gate delete:
    * the worker's runs in its own context and never passes through here. Its
    * return value is what verify reads as race_errs[0]. */
   function onDelete(count, outsAddr, ret) {
-    if (count !== 1 || S.outsBase === null) return;
+    if (count !== 1) return;
     var r = row();
     if (!r) return;
-    var d = readU32(S.outsBase, 0);
+    var d = readU32(outsAddr, 0);
+    if (d === null) d = globalOuts(0);
     r.gate = true;
     r.del2 = (d === null || d === undefined) ? u32(ret) : d;
-    r.slot = readU32(S.outsBase + 4, 0);
+    r.slot = readU32(outsAddr, 1);
     if (r.slot === null) r.slot = globalOuts(1);
   }
 
@@ -411,11 +431,44 @@
     if (/^aio_ids/.test(m)) return true;
     if (/^tcp_state/.test(m)) {
       var b = row();
-      if (b) b.tcp = (m.split(": ")[1] || "?").trim();
+      if (b) b.tcp = num((m.split(": ")[1] || "").trim());
       return true;
     }
-    if (/^(poll_err|race_errs|client_sock|connected_sock|server_sock|spawn race|race worker)/.test(m)) return true;
+    /* lapse logs outs[0] immediately after the race poll and again after the
+     * worker promise resolves. Those two lines are the ground truth; the
+     * wrappers only guess at the same values a few instructions earlier. */
+    if (/^poll_err/.test(m)) {
+      var p = row();
+      if (p) p.plog = errval(m);
+      return true;
+    }
+    if (/^race_errs/.test(m)) {
+      var f = row();
+      if (f) {
+        f.fin0 = errval(m, 0);
+        f.fin1 = errval(m, 1);
+        if (f.fin1 === null) f.fin1 = globalOuts(1);
+      }
+      return true;
+    }
+    if (/^(client_sock|connected_sock|server_sock|spawn race|race worker)/.test(m)) return true;
     return false;
+  }
+
+  /* `poll_err: 0x80020003` / `race_errs: 0x0,0x80020003` -> u32 */
+  function errval(line, idx) {
+    var tail = line.split(/:\s*/)[1] || "";
+    var parts = tail.split(/\s*,\s*/);
+    var pick = (idx === undefined) ? parts[0] : parts[idx];
+    if (pick === undefined || pick === "") return null;
+    var v = parseInt(pick.replace(/^0x/i, ""), 16);
+    return isNaN(v) ? null : u32(v);
+  }
+
+  function num(v) {
+    if (v === null || v === undefined) return null;
+    var n = parseInt(String(v), 10);
+    return isNaN(n) ? null : n;
   }
 
   /* ------------------------------------------------------------------ */
@@ -441,8 +494,9 @@
         else out("      " + p.call + "(bogus id) -> " + hex(p.outs0, 8) + " " + decode(p.outs0));
       }
     }
-    out("    outs[0] after the forwarding poll: " +
-        (S.forward === null ? "?" : hex(S.forward, 8) + " " + decode(S.forward)));
+    out("    outs[0] after the pre-close cancel|poll: " +
+        (S.forward === null ? "?" : hex(S.forward, 8) + " " + pollName(S.forward)));
+    out("    gate: outs[0] !== 0x80020003 && tcp_state !== 4");
     out("    shim: " + (S.shim ? "ON -- outs[0] forced to 0 before lapse reads it"
                               : "off -- lapse sees the raw slot"));
     if (S.workerSpin) {
@@ -454,13 +508,16 @@
     }
 
     var bags = {}, order = [];
+    var drift = 0;
     for (var i = 0; i < n; i++) {
       var r = rows[i];
-      var key = "poll=" + (r.poll === null ? "?" : hex(r.poll, 8)) +
-                "  gate=" + (r.gate ? "ran" : "blocked") +
-                "  del2=" + (r.del2 === null ? "-" : hex(r.del2, 8)) +
-                "  slot=" + (r.slot === null ? "-" : hex(r.slot, 8)) +
+      var pv = (r.plog !== null) ? r.plog : r.poll;
+      if (r.plog !== null && r.poll !== null && r.plog !== r.poll) drift++;
+      var key = "poll=" + (pv === null ? "?" : hex(pv, 8) + " " + pollName(pv)) +
                 "  tcp=" + (r.tcp === null ? "?" : r.tcp) +
+                "  gate=" + (r.gate ? "ran" : "blocked") +
+                "  del2=" + (r.del2 === null ? "-" : hex(r.del2, 8) + " " + decode(r.del2)) +
+                "  worker=" + (r.fin1 === null ? "-" : hex(r.fin1, 8) + " " + decode(r.fin1)) +
                 (r.spin === null ? "" : "  delay=" + S.spin[r.spin]) +
                 (r.yields === null ? "" : "  yield=" + r.yields);
       if (!bags[key]) { bags[key] = 0; order.push(key); }
@@ -470,42 +527,66 @@
     for (var k = 0; k < order.length; k++) {
       out("      " + pad(bags[order[k]], 4) + " x  " + order[k]);
     }
+    if (drift) {
+      out("    wrapped poll read != lapse's own poll_err on " + drift + "/" + n +
+          " attempts -- the wrapper is reading a different moment, trust poll_err", "bad");
+    }
 
+    var pollOf = function (r) { return (r.plog !== null) ? r.plog : r.poll; };
     var opened = rows.filter(function (r) { return r.gate; });
-    var alive  = rows.filter(function (r) { return r.poll === 0; });
-    var delOk  = rows.filter(function (r) { return r.del2 === 0; });
-    var slotOk = rows.filter(function (r) { return r.slot === 0; });
-    var won    = rows.filter(function (r) { return r.gate && r.del2 === 0 && r.slot === 0; });
-    var lost   = rows.filter(function (r) { return isErr(r.poll, 3); });
-    var intr   = rows.filter(function (r) { return isErr(r.poll, 4); });
+    var alive0 = rows.filter(function (r) { return pollOf(r) === 0; });
+    var lost   = rows.filter(function (r) { return isErr(pollOf(r), 3); });
+    var st4    = rows.filter(function (r) { return pollOf(r) === 4; });
+    var other  = rows.filter(function (r) {
+      var v = pollOf(r);
+      return v !== null && v !== 0 && v !== 4 && !isErr(v, 3);
+    });
+    var tcpEst = rows.filter(function (r) { return r.tcp === 4; });
+    var tcpOther = rows.filter(function (r) { return r.tcp !== null && r.tcp !== 4; });
+    var delOk  = rows.filter(function (r) { return r.gate && r.del2 === 0; });
+    var slotOk = rows.filter(function (r) { return r.gate && r.fin1 === 0; });
+    var won    = rows.filter(function (r) { return r.gate && r.del2 === 0 && r.fin1 === 0; });
+
+    /* why each blocked attempt never reached the delete: the gate is two terms */
+    var blockedByPoll = rows.filter(function (r) { return !r.gate && isErr(pollOf(r), 3); });
+    var blockedByTcp  = rows.filter(function (r) { return !r.gate && !isErr(pollOf(r), 3); });
 
     out("");
     out("    gate reached the second delete : " + opened.length + "/" + n);
-    out("    race poll saw the req alive    : " + alive.length + "/" + n + "   (poll==0)");
-    out("    worker delete landed first     : " + lost.length + "/" + n + "   (poll==ESRCH)");
-    if (intr.length) out("    poll interrupted               : " + intr.length + "/" + n + "   (poll==EINTR)");
-    out("    second delete returned 0       : " + delOk.length + "/" + n + "   (race_errs[0])");
-    out("    race slot zero at verify       : " + slotOk.length + "/" + n + "   (race_errs[1])");
+    out("    poll == 0   (req still alive)  : " + alive0.length + "/" + n);
+    out("    poll == ESRCH (worker beat it) : " + lost.length + "/" + n);
+    if (st4.length)   out("    poll == 4   (state ABORTED)    : " + st4.length + "/" + n);
+    if (other.length) out("    poll == other                  : " + other.length + "/" + n);
+    out("    tcp_state == 4 (ESTABLISHED)   : " + tcpEst.length + "/" + n);
+    if (tcpOther.length) out("    tcp_state != 4                 : " + tcpOther.length + "/" + n);
+    if (blockedByPoll.length) out("    blocked by term 1 (poll==ESRCH) : " + blockedByPoll.length + "/" + n);
+    if (blockedByTcp.length)  out("    blocked by term 2 (tcp==4)      : " + blockedByTcp.length + "/" + n);
+    out("    race_errs[0] == 0 (main delete)  : " + delOk.length + "/" + opened.length + " opened, " + n + " attempts");
+    out("    race_errs[1] == 0 (worker delete): " + slotOk.length + "/" + opened.length + " opened, " + n + " attempts");
     out("    BOTH -- that is the win        : " + won.length + "/" + n);
 
     if (S.spin.length > 1) {
       out("");
-      out("    live poll per worker delay:");
+      out("    per worker delay:");
       for (var s = 0; s < S.spin.length; s++) {
         var b = rows.filter(function (r) { return r.spin === s; });
-        var w = b.filter(function (r) { return r.poll === 0; });
         if (!b.length) continue;
-        out("      " + pad(S.spin[s], 6) + " us : " + w.length + "/" + b.length + "  (" + pct(w.length, b.length) + ")");
+        var bg = b.filter(function (r) { return r.gate; });
+        var ba = b.filter(function (r) { return pollOf(r) === 0; });
+        out("      " + pad(S.spin[s], 6) + " us : gate " + pad(bg.length, 3) + "/" + pad(b.length, 3) +
+            "  alive poll " + pad(ba.length, 3) + "/" + b.length);
       }
     }
     if (S.yields.length > 1) {
       out("");
-      out("    live poll per yield count:");
+      out("    per yield count:");
       for (var y = 0; y < S.yields.length; y++) {
         var yb = rows.filter(function (r) { return r.yields === S.yields[y]; });
-        var yw = yb.filter(function (r) { return r.poll === 0; });
         if (!yb.length) continue;
-        out("      yield " + pad(S.yields[y], 2) + " : " + yw.length + "/" + yb.length + "  (" + pct(yw.length, yb.length) + ")");
+        var yg = yb.filter(function (r) { return r.gate; });
+        var ya = yb.filter(function (r) { return pollOf(r) === 0; });
+        out("      yield " + pad(S.yields[y], 2) + " : gate " + pad(yg.length, 3) + "/" + pad(yb.length, 3) +
+            "  alive poll " + pad(ya.length, 3) + "/" + yb.length);
       }
     }
 
@@ -515,38 +596,59 @@
     if (cl) out("    close(): n=" + cl.n + "  min=" + cl.min + "  med=" + cl.med + "  max=" + cl.max + " ms");
 
     out("");
-    var v = verdict(opened.length, alive.length, delOk.length, won.length, n);
+    var v = verdict({
+      n: n, opened: opened.length, alive0: alive0.length, lost: lost.length,
+      st4: st4.length, tcpEst: tcpEst.length, delOk: delOk.length,
+      slotOk: slotOk.length, won: won.length
+    });
     v.split("\n").forEach(function (line, idx) {
       out((idx ? "             " : "    verdict: ") + line, won.length ? "ok" : "cand");
     });
     out("");
   }
 
-  function verdict(opened, alive, delOk, won, n) {
-    if (won > 0) {
-      return "RACE WON " + won + "/" + n + " -- second delete returned 0 on a slot the poll had\n" +
-             "already seen alive. that is the double free. if the run still stopped, the next\n" +
-             "stop is find_rthdr_twins / leak_kaddrs, and from there it is a 14.04 offset\n" +
-             "question, not timing.";
+  function verdict(s) {
+    var n = s.n;
+
+    if (s.won > 0) {
+      return "RACE WON " + s.won + "/" + n + " -- the poll returned a live slot and both deletes\n" +
+             "returned 0. that is the double free. if the run still stopped, the next stop is\n" +
+             "find_rthdr_twins / leak_kaddrs, and from there it is a 14.04 offset question,\n" +
+             "not timing.";
     }
-    if (opened === 0) {
-      return "the gate never reached the second delete, so nothing could verify. that means\n" +
-             "lapse's outs[0] comparison rejected every attempt. run mode 'shim' and compare\n" +
-             "the del2 column before and after.";
+    if (s.opened === 0 && s.lost === n) {
+      return "the worker's delete lands before the poll on all " + n + " attempts (poll == ESRCH),\n" +
+             "so lapse correctly refuses to delete again. the yield at line 546 is handing the\n" +
+             "core to the worker every time -- it is pinned to the same core at RTP. run mode\n" +
+             "'noyield': the poll then runs before the worker ever wakes, the gate opens, and the\n" +
+             "double free happens at the delete behind it.";
     }
-    if (alive > 0 && delOk === 0) {
-      return "the poll saw the request alive on " + alive + "/" + n + " attempts, but the second\n" +
-             "delete never returned 0: the worker freed the object between the poll and the\n" +
-             "delete, so the second delete found it already gone. the race is not being lost\n" +
-             "at the poll -- it is being lost in the gap after it. push the worker later:\n" +
-             "mode 'timing' or 'timing2'.";
+    if (s.opened === 0 && s.tcpEst === n) {
+      return "tcp_state stays ESTABLISHED on every attempt, so the gate's second term blocks it\n" +
+             "before the socket ever moves. that is the SO_LINGER close, not the race. check\n" +
+             "the linger struct layout and the close timing before tuning anything else.";
     }
-    if (alive === 0) {
-      return "the worker's delete lands before the main poll every time (poll==ESRCH on all " + n + ").\n" +
-             "that is pure ordering. try 'yields' at yield 0, then 'timing2'.";
+    if (s.opened === 0) {
+      return "the gate never reached the second delete on any attempt. poll values: " +
+             s.alive0 + " alive, " + s.lost + " ESRCH, " + s.st4 + " ABORTED, " +
+             s.tcpEst + " with tcp ESTABLISHED.\n" +
+             "ESRCH leading means the worker's delete always finishes first -- run 'noyield'.\n" +
+             "ABORTED leading should have opened the gate, so if the gate stayed shut the wrapper\n" +
+             "is misreading the call order: paste the whole report.";
     }
-    return "mixed -- paste the outcome table. the del2 and slot columns say which half of\n" +
-           "verify failed on each attempt, and that is the next thing to chase.";
+    if (s.delOk === 0) {
+      return "the gate opened " + s.opened + "/" + n + " times, but the second delete never returned\n" +
+             "0: the worker freed the object between the poll and the delete. the race is lost\n" +
+             "in the gap after the poll, not at it. push the worker later -- mode 'timing' for\n" +
+             "microseconds, 'timing2' for milliseconds.";
+    }
+    if (s.slotOk === 0) {
+      return "the second delete succeeded " + s.delOk + "/" + n + " times but the race slot (outs[1],\n" +
+             "the worker's delete) never came back 0, so the verify can never be satisfied. that\n" +
+             "is the worker's own delete failing, not the ordering.";
+    }
+    return "mixed -- " + s.opened + "/" + n + " gate openings, " + s.won + " wins. paste the outcome\n" +
+           "table: the del2 and slot columns say which half of verify failed per attempt.";
   }
 
   /* ------------------------------------------------------------------ */
@@ -560,7 +662,10 @@
     return {
       mode: S.mode, shim: S.shim, calibration: S.cal, forward: S.forward,
       attempts: S.rows.length,
-      won: S.rows.filter(function (r) { return r.gate && r.del2 === 0 && r.slot === 0; }).length,
+      won: S.rows.filter(function (r) {
+        var slot = (r.fin1 !== null) ? r.fin1 : r.slot;
+        return r.gate && r.del2 === 0 && slot === 0;
+      }).length,
       rows: S.rows
     };
   }
