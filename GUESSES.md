@@ -220,4 +220,62 @@ less: it would turn a real ESRCH into a match. The gate is not the blocker —
 right before lapse reads it): if the `del2`/`worker` columns do not change with
 the shim on, the gate was never the problem.
 
+## Rung 5 - the second clock (noyield log, decoded)
+
+`noyield` on the same console, 128 attempts, and the first term of the gate
+stops rejecting:
+
+```
+poll == 0x00010004 raw EINTR       128/128
+tcp  == 4 (ESTABLISHED)            128/128
+gate = blocked                     128/128
+blocked by term 2 (tcp==4)         128/128
+```
+
+Three facts, and they change the model:
+
+* **`0x00010004` is what 14.04 calls "still there".** It is not an errno and it
+  is not the pre-close `ABORTED (4)`. 14.02 returned plain `0` for a live
+  request; 14.04 splits the word (`hi=0x0001 lo=0x0004`). The gate compares
+  against `0x80020003`, so `0x00010004` passes term 1 on its own. The poll is
+  no longer the blocker — dropping the yield fixed exactly what it was supposed
+  to fix.
+* **`tcp_state` is now 4 on every attempt**, where `control` gave 5 on 123.
+  lapse reads `TCP_INFO` from `connected_sock` — the *accept* side — never from
+  the socket it just closed. `close(client_sock)` hands the FIN to netisr, and
+  netisr needs a scheduler turn to pull it off the loopback queue. The single
+  `sched_yield` was giving it that turn. Removing it starves netisr, so the
+  accept socket never reaches `CLOSE_WAIT`.
+* **So there are two clocks, not one.** The poll wants no yield (worker must
+  not delete first); `tcp_state` wants a yield (netisr must process the FIN).
+  One `sched_yield` cannot serve both, which is why `control` and `noyield`
+  each block the gate on a different term and neither ever opens it.
+
+### The lever: yield *inside* close()
+
+lapse's order is
+
+```
+close(client_sock)  ->  race_worker.execute('aio_delete')  ->  sched_yield  ->  poll
+```
+
+There is a gap between the close and the worker spawn that no yield currently
+uses. A `sched_yield` there is given to netisr only — the worker's delete has
+not been posted yet, so it cannot lose the race. That is mode `settle`:
+
+| mode | close settle (yields) | lapse yield | purpose |
+|---|---|---|---|
+| `settle` | `0 / 1 / 3 / 8` | 0 | **first run** — 0 is the A/B, so one run shows whether settle moves `tcp` at all |
+| `settle2` | `20 / 60` | 0 | if 8 is not enough, netisr needs more than a scheduler turn |
+| `late` | `1 / 3` | 0 | settle plus a 40 us worker delay in case the worker still lands first |
+
+The per-attempt bucket in the report prints `gate x/y`, `tcp != 4 x/y` and
+`live poll x/y` for each settle count, so "did it work" is one line, not an
+argument.
+
+**What a win looks like:** any row with `del2 == 0` and `worker == 0` under
+`gate=ran`. That is the double free, and from there the chain moves to
+`find_rthdr_twins` — which is an offset port, not a timing question.
+
+
 

@@ -694,7 +694,7 @@
       }
 
       /* ---------- lapse retry (button) ---------- */
-      var raceMode = "noyield";
+      var raceMode = "settle";
       function raceReport() {
         if (window.Race) Race.report(log);
         else lapseSummary();
@@ -718,7 +718,7 @@
         try {
           mark(1, "ok"); mark(2, "ok"); mark(3, "ok");
           mark(4, "ok"); mark(5, "bad", "no apm");
-          raceMode = ($("strategy") && $("strategy").value) || "noyield";
+          raceMode = ($("strategy") && $("strategy").value) || "settle";
           log("    race lab mode: " + raceMode, "cand");
           await runLapse();
           raceReport();
@@ -837,7 +837,7 @@
           o.value = k; o.textContent = Race.modes[k].label;
           sel.appendChild(o);
         });
-        sel.value = "noyield";
+        sel.value = "settle";
       }
 
       var fw = detect();
