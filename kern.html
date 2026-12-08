@@ -1,0 +1,763 @@
+<!doctype html>
+<html class="landing" lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>ps4 · kernel step</title>
+    <link rel="stylesheet" href="style.css" />
+    <style>
+      /* ---- page = one screen, log gets everything left ---- */
+      body { padding: 0 !important; display: block !important; overflow: hidden; height: 100vh; }
+      #brand { position: static !important; padding: 6px 0 5px !important; }
+      #brand b { font-size: 14px; }
+      .shell { width: 96% !important; max-width: 1100px !important; margin: 0 auto; height: calc(100vh - 52px); padding: 6px 0; }
+      .panel { height: 100%; display: flex; flex-direction: column; padding: 10px 14px 8px !important; }
+      .lede { display: none; }
+      .field { padding: 4px 10px; font-size: 12px; flex: 0 0 auto; }
+      .field b { font-size: 12px; }
+
+      .stage { font: 10px/1.55 var(--mono); padding: 0; flex: 0 0 auto; }
+      #stages { margin: 5px 0 6px !important; flex: 0 0 auto; }
+
+      .row2 { display: flex; gap: 8px; flex: 0 0 auto; }
+      .row2 .btn { flex: 1; margin-top: 0; }
+      .btn { padding: 9px 6px; font-size: 13px; }
+      .btn2 { width: 100%; margin-top: 5px; padding: 9px 6px; font-size: 13px; }
+      .status { font-size: 11px; margin-top: 4px; flex: 0 0 auto; }
+
+      /* the log itself: biggest element on the page, dips into the screen */
+      #log {
+        flex: 1 1 auto; min-height: 120px; max-height: none !important;
+        margin-top: 5px; padding: 8px 10px;
+        font: 12.5px/1.32 var(--mono) !important;
+        cursor: pointer;
+      }
+      .warn { font: 9.5px/1.4 var(--mono); margin-top: 4px; flex: 0 0 auto; color: var(--err); }
+      .prev { font: 10px/1.4 var(--mono); margin-top: 3px; flex: 0 0 auto; }
+      .btn[disabled] { opacity: .45; }
+
+      /* ---- full-screen log ---- */
+      #full { position: fixed; inset: 0; z-index: 95; background: var(--bg); display: none; flex-direction: column; padding: 5px; }
+      #full.on { display: flex; }
+      #full .row2 { gap: 6px; margin-bottom: 4px; }
+      #full .row2 .btn { margin-top: 0; padding: 10px; font-size: 14px; }
+      #full-pre {
+        flex: 1; margin: 0; padding: 8px 10px; overflow: auto;
+        background: var(--sunk); border: 1px solid var(--line); border-radius: 6px;
+        font: 13px/1.34 var(--mono); color: var(--fg);
+        white-space: pre-wrap; word-break: break-word;
+      }
+      #fitnote { font: 10px/1.35 var(--mono); color: #8b93a1; margin-top: 3px; text-align: center; }
+    </style>
+  </head>
+  <body>
+    <div id="brand">
+      <b>kernel step</b>
+      <span class="credit">14.04 · two chains</span>
+    </div>
+
+    <div class="shell">
+      <main class="panel">
+        <div class="field"><span>firmware</span><b id="fwline">detecting…</b></div>
+
+        <div id="stages"></div>
+
+        <div class="row2">
+          <button class="btn" id="run" type="button">run kernel step</button>
+          <button class="btn" id="copy" type="button">copy log</button>
+        </div>
+
+        <button class="btn btn2" id="jb" type="button" disabled>locked — run the step first</button>
+
+        <p class="status" id="status">idle</p>
+        <pre class="log" id="log"></pre>
+        <p class="warn">tap the log for full screen · a wrong kernel write hard-resets the console, it does not brick it · every line is saved as it prints</p>
+
+        <div id="prev" class="prev"></div>
+      </main>
+    </div>
+
+    <div id="full">
+      <div class="row2">
+        <button class="btn" id="full-close" type="button">close</button>
+        <button class="btn" id="full-copy" type="button">copy</button>
+        <button class="btn" id="full-jb" type="button" disabled>locked</button>
+      </div>
+      <div id="fitnote"></div>
+      <pre id="full-pre"></pre>
+    </div>
+
+    <script>
+    (function () {
+      "use strict";
+
+      var ORIGIN = "https://webkitty.arabpixel.net/src/wobkot/";
+      var CORE = ["misc.js", "ps4/impl.js", "userland.js"];
+      var SAVE_KEY = "kern_step_v3";
+
+      var $ = function (id) { return document.getElementById(id); };
+      var logEl = $("log"), statusEl = $("status"), stagesEl = $("stages");
+      var lines = [], mode = "locked", loaded = {}, apmFlags = null, apm0Flags = null;
+
+      // arw.init() sprays the JSC heap; do zero DOM work while it runs.
+      // lines are buffered and painted once the primitive is up.
+      var quiet = false, pending = [];
+      function log(msg, cls) {
+        lines.push(msg);
+        if (quiet) { pending.push([msg, cls]); return; }
+        appendLine(msg, cls);
+      }
+      function appendLine(msg, cls, noFit) {
+        var d = document.createElement("div");
+        d.textContent = msg;
+        if (cls) d.className = cls;
+        logEl.appendChild(d);
+        logEl.scrollTop = logEl.scrollHeight;
+        save("auto");
+        if ($("full").classList.contains("on")) {
+          renderFull();
+          if (!noFit) fitFull();
+        }
+      }
+      // paint buffered lines without re-fitting the font for every one
+      function drain() {
+        var q = pending; pending = [];
+        for (var i = 0; i < q.length; i++) appendLine(q[i][0], q[i][1], true);
+        if (q.length && $("full").classList.contains("on")) fitFull();
+      }
+      function flushLog() {
+        quiet = false;
+        drain();
+      }
+      // run a timing-sensitive chain with no DOM work; paint at milestones only
+      function runQuiet(fn) {
+        var wasSafe = safeToSave;
+        safeToSave = false;
+        quiet = true; pending = [];
+        return Promise.resolve().then(fn).then(function (r) {
+          flushLog(); safeToSave = wasSafe; return r;
+        }, function (e) {
+          flushLog(); safeToSave = wasSafe; throw e;
+        });
+      }
+      var safeToSave = false; // no localStorage churn while JSC is being groomed
+      function saveNow(stageName) {
+        try {
+          localStorage.setItem(SAVE_KEY, JSON.stringify({
+            when: new Date().toISOString(), fw: label, stage: stageName,
+            lines: lines.slice(-300)
+          }));
+        } catch (e) {}
+      }
+      function save(stageName) {
+        if (!safeToSave) return;
+        saveNow(stageName);
+      }
+
+      function renderFull() { $("full-pre").textContent = lines.join("\n"); }
+      // shrink the full-screen font until the whole log fits — no scrolling
+      function fitFull() {
+        var pre = $("full-pre");
+        var size = 13, guard = 0;
+        pre.style.fontSize = size + "px";
+        while (pre.scrollHeight > pre.clientHeight + 2 && size > 8 && guard++ < 24) {
+          size -= 0.5;
+          pre.style.fontSize = size + "px";
+        }
+        var note = $("fitnote");
+        if (note) {
+          var n = lines.length;
+          note.textContent = pre.scrollHeight <= pre.clientHeight + 2
+            ? n + " lines — all on this screen"
+            : n + " lines — longer than the screen, so it scrolls; press copy for the full text";
+        }
+      }
+      function openFull() {
+        renderFull();
+        $("full").classList.add("on");
+        $("full-pre").scrollTop = 0;
+        fitFull();
+        syncJb();
+      }
+      function closeFull() { $("full").classList.remove("on"); }
+
+      var STAGES = [
+        "load core modules",
+        "arw.init()",
+        "rop.init() + syscalls",
+        "load kernel.js",
+        "device check: /dev/apm errno",
+        "kernel chain (afterglow or lapse)",
+        "jailbreak (manual)"
+      ];
+      function resetStages() {
+        stagesEl.innerHTML = "";
+        STAGES.forEach(function (name, i) {
+          var row = document.createElement("div");
+          row.className = "stage";
+          row.id = "s" + (i + 1);
+          row.innerHTML = '<b>' + (i + 1) + ". " + name + '</b><span class="wait">waiting</span>';
+          stagesEl.appendChild(row);
+        });
+      }
+      function mark(n, state, text) {
+        var row = $("s" + n);
+        if (!row) return;
+        var span = row.querySelector("span");
+        span.className = state;
+        span.textContent = text || (state === "ok" ? "ok" : state === "bad" ? "FAILED" : "waiting");
+      }
+
+      // every line is persisted from log(); "registering ..." struct noise is dropped
+      window.logger = {
+        verbose: true, init: function () {},
+        log: function (prefix, m) { log("    " + prefix + " " + m); if (quiet) drain(); },
+        info: function (m) {
+          log("    " + m);
+          if (quiet) { drain(); saveNow("chain-milestone"); }
+        },
+        error: function (m) { log("    [-] " + m, "bad"); if (quiet) { drain(); saveNow("chain-milestone"); } },
+        debug: function (m) {
+          if (/^registering /.test(m)) return;
+          log("    [*] " + m);
+        }
+      };
+
+      function loadScript(src) {
+        if (loaded[src]) return Promise.resolve();
+        return new Promise(function (res, rej) {
+          var s = document.createElement("script");
+          s.src = src; s.async = false;
+          s.onload = function () { loaded[src] = 1; res(); };
+          s.onerror = function () { rej(new Error("could not load " + src)); };
+          document.head.appendChild(s);
+        });
+      }
+
+      function detect() {
+        var ua = navigator.userAgent || "";
+        if (!/PlayStation 4/.test(ua)) return null;
+        var m = /PlayStation\s+4\/(\d+)\.(\d+)/.exec(ua);
+        if (!m) return null;
+        return { major: parseInt(m[1], 10), minor: parseInt(m[2], 16) };
+      }
+
+      function errText() {
+        try { return errno() + " " + strerror(); } catch (e) { return "?"; }
+      }
+      function bytesHex(addr, len) {
+        var u8 = new Uint8Array(ArrayBuffer.from(addr, len));
+        return Array.prototype.map.call(u8, function (b) { return b.toString(16).padStart(2, "0"); }).join(" ");
+      }
+
+      /* ---------- device nodes, with the real errno ---------- */
+      function tryOpen(path, flags) {
+        var fd = -1;
+        try { fd = fn.open.invoke(path, flags, 0); }
+        catch (e) { log("    " + path + " flags=0x" + flags.toString(16) + " threw: " + e.message, "bad"); return -1; }
+        if (fd >= 0) {
+          log("    " + path + " flags=0x" + flags.toString(16) + " -> fd " + fd, "ok");
+          try { fn.close.invoke(fd); } catch (e) {}
+        } else {
+          log("    " + path + " flags=0x" + flags.toString(16) + " -> -1 (errno " + errText() + ")", "bad");
+        }
+        return fd;
+      }
+
+      function listDev() {
+        var fd = -1;
+        try { fd = fn.open.invoke("/dev", 0, 0); }
+        catch (e) { log("    open(/dev) threw: " + e.message, "bad"); return; }
+        if (fd < 0) { log("    open(/dev) -> -1 (errno " + errText() + ")", "bad"); return; }
+
+        var buf = mem.alloc(0x4000);
+        var basep = mem.alloc(8);
+        var getd = null, id = 0;
+        var ids = [196, 272];
+        for (var k = 0; k < ids.length && !getd; k++) {
+          try { getd = new NativeFunction(ids[k], "number"); id = ids[k]; }
+          catch (e) { log("    syscall " + ids[k] + " unavailable"); }
+        }
+        if (!getd) { log("    no getdirentries/getdents in the table", "bad"); return; }
+        log("    using getdirentries id 0x" + id.toString(16));
+
+        var names = [], seen = {};
+        for (var round = 0; round < 8; round++) {
+          var n = 0;
+          try { n = getd.invoke(fd, buf, 0x4000, basep); }
+          catch (e) { log("    dirent call threw: " + e.message, "bad"); break; }
+          if (n === -1) { log("    dirent -> -1 (errno " + errText() + ")", "bad"); break; }
+          if (!n || n <= 0) break;
+
+          var v = arw.view(buf), cur = "";
+          for (var i = 0; i < n; i++) {
+            var c = v.getUint8(i);
+            if (c >= 0x21 && c < 0x7f) cur += String.fromCharCode(c);
+            else {
+              if (cur.length >= 2 && cur.length <= 40 && !seen[cur]) { seen[cur] = 1; names.push(cur); }
+              cur = "";
+            }
+          }
+          if (n < 0x4000) break;
+        }
+        try { fn.close.invoke(fd); } catch (e) {}
+
+        if (names.length) log("    /dev: " + names.join("  "), "ok");
+        else {
+          log("    /dev: nothing decoded — raw first 128 bytes:", "bad");
+          log("    " + bytesHex(buf, 128), "bad");
+        }
+      }
+
+      /* ---------- afterglow needs /dev/apm; force the flag that worked ---------- */
+      function forceApmFlags(flags, flags0) {
+        var real = fn.open;
+        fn.open = {
+          addr: real.addr, id: real.id, chain: real.chain,
+          invoke: function (p, f, m) {
+            if (p === "/dev/apm") f = flags;
+            else if (p === "/dev/apm0") f = flags0;
+            return real.invoke(p, f, m);
+          }
+        };
+        log("    patched fn.open: /dev/apm flags=0x" + flags.toString(16) +
+            ", /dev/apm0 flags=0x" + flags0.toString(16), "cand");
+      }
+
+      /* ---------- base recovery (only for afterglow) ---------- */
+      function deriveBase() {
+        var tableOff = impl.k_kl_lock;
+        var ptr = kernel_base.add(tableOff);
+        var mask = new BInt("0xffffffffffe00000");
+        var aligned = ptr.and(mask);
+        var off = ptr.sub(aligned);
+        var offNum = off.i;
+
+        log("    raw kl ptr      = " + ptr.toString());
+        log("    2 MiB floor     = " + aligned.toString());
+        log("    derived offset  = 0x" + offNum.toString(16));
+        log("    14.02 table off = 0x" + tableOff.toString(16));
+
+        if (offNum === tableOff) {
+          log("    MATCH: 14.04 k_kl_lock == 14.02 — base is exact", "ok");
+        } else if (offNum === tableOff + 0x100000) {
+          log("    AMBIGUOUS: base " + aligned.toString() + " with offset 0x" + offNum.toString(16), "cand");
+          log("    or base " + aligned.add(0x100000).toString() + " with the 14.02 offset", "cand");
+        } else {
+          log("    DRIFT: 14.04 k_kl_lock is 0x" + offNum.toString(16) + " (table had 0x" + tableOff.toString(16) + ")", "cand");
+        }
+        kernel_base = aligned;
+        log("    kernel_base = " + kernel_base.toString(), "ok");
+      }
+
+      /* ---------- chain A: afterglow (apm clone UAF) ---------- */
+      async function runAfterglow() {
+        if (apmFlags !== 0 || apm0Flags !== 0) forceApmFlags(apmFlags, apm0Flags);
+        log("[6/7] loading ps4/afterglow.js");
+        await loadScript(ORIGIN + "ps4/afterglow.js");
+        log("[6/7] exploit_main() — apm clone UAF ...");
+        save("before-afterglow");
+        await runQuiet(function () { return exploit_main(); });
+        if (typeof kv === "undefined" || !kv) throw new Error("afterglow returned without a kernel view");
+        log("[6/7] kernel read/write primitive is UP (afterglow)", "ok");
+        log("    recovering kernel base by 2 MiB alignment");
+        deriveBase();
+      }
+
+      /* ---------- chain B: lapse (no device node needed) ----------
+         lapse needs the harness worker. upstream thread.js builds
+         `new Worker('src/wobkot/worker.js')`, which is relative to our page
+         (404 on github.io); a classic Worker also cannot be created from a
+         cross-origin URL. so: boot one same-origin blob worker whose
+         importScripts() resolves every module against the webkitty origin,
+         then point the global Worker constructor at that blob. thread.js and
+         the worker protocol then run completely unchanged. */
+      var ROOT = ORIGIN.replace(/src\/wobkot\/$/, "");
+      var LAPSE_WORKER_URL = null;
+
+      function installLapseWorker() {
+        if (window.__lapseWorker) return;
+        if (!window.Worker || !window.Blob || !window.URL || !URL.createObjectURL) {
+          log("    this browser has no Worker/Blob support — lapse needs both", "bad");
+          return;
+        }
+
+        var boot = [
+          "if (typeof self.globalThis === 'undefined') self.globalThis = self;",
+          "var __wb_base = " + JSON.stringify(ORIGIN) + ";",
+          "var __wb_i = self.importScripts.bind(self);",
+          "self.importScripts = function () {",
+          "  var a = [];",
+          "  for (var i = 0; i < arguments.length; i++) a.push(new URL(String(arguments[i]), __wb_base).href);",
+          "  return __wb_i.apply(self, a);",
+          "};",
+          "__wb_i(__wb_base + 'worker.js');"
+        ].join("\n");
+
+        try { LAPSE_WORKER_URL = URL.createObjectURL(new Blob([boot], { type: "text/javascript" })); }
+        catch (e) { log("    blob worker unavailable: " + e.message, "bad"); return; }
+
+        // load_script() is provided by main.js upstream; lapse asks for
+        // 'src/wobkot/thread.js' exactly once.
+        window.load_script = function (src) {
+          return loadScript(new URL(String(src), ROOT).href);
+        };
+
+        // every Worker() the harness builds becomes our same-origin blob.
+        // a subclass (not a factory) so `class Thread extends Worker` keeps
+        // Thread.prototype in the chain — the upstream methods live there.
+        var RealWorker = window.Worker;
+        class WorkerBridge extends RealWorker {
+          constructor() { super(LAPSE_WORKER_URL); }
+        }
+        window.Worker = WorkerBridge;
+
+        window.__lapseWorker = true;
+        log("    worker bridge ready (blob + rewritten importScripts)", "cand");
+      }
+
+      // 14.x has no k_evf_cv_desc in impl_map; the fallback table marks it
+      // null ("unsupported"), which makes the Proxy throw. lapse only uses it
+      // to compute kernel_base, and nothing on this chain reads kernel_base,
+      // so a placeholder is honest and harmless.
+      function patchImpl14() {
+        try {
+          if (typeof impl_map === "undefined" || !impl_map[14] || !impl_map[14][2]) return;
+          if (impl_map[14][2].k_evf_cv_desc === undefined) {
+            impl_map[14][2].k_evf_cv_desc = 0;
+            log("    impl shim: k_evf_cv_desc = 0 for 14.04 (unused kernel_base only)", "cand");
+          }
+        } catch (e) {
+          log("    impl shim failed: " + e.message, "bad");
+        }
+      }
+
+      async function runLapse() {
+        installLapseWorker();
+        if (!window.__lapseWorker) throw new Error("no worker support for lapse on this browser");
+        patchImpl14();
+        mark(6, "busy", "lapse");
+        log("[6/7] loading lapse.js (aio/ipv6 chain)");
+        await loadScript(ORIGIN + "lapse.js");
+        log("[6/7] exploit_main() — lapse ...");
+        log("    this is a different kernel bug; it may be patched on 14.04", "cand");
+        log("    struct offsets (pid/filedesc) come from the shared table, not a 14.04 dump;", "cand");
+        log("    the chain checks 'evf cv' + pid before writing, but a hard reset is possible.", "cand");
+        save("before-lapse");
+        await runQuiet(function () { return exploit_main(); });
+        if (typeof kv === "undefined" || !kv) throw new Error("lapse returned without a kernel view");
+        log("[6/7] kernel read/write primitive is UP (lapse)", "ok");
+        log("    base not needed: find_all_proc()/jailbreak() walk fdt_ofiles, not the image", "cand");
+      }
+
+      function chainDone() {
+        mark(6, "ok", "ARW");
+        mark(7, "wait", "press jailbreak");
+        setMode("jailbreak");
+        log("");
+        log("RESULT: kernel ARW works on " + label + " — press the green button.", "ok");
+        statusEl.textContent = "kernel ARW";
+        statusEl.className = "status ok";
+      }
+
+      /* ---------- run ---------- */
+      async function boot() {
+        beginWork("loading");
+        quiet = true; pending = [];
+        $("run").disabled = true;
+        setMode("locked");
+        apmFlags = null; apm0Flags = null;
+        if (loaded["__core"]) { /* reloading core is safe but pointless */ }
+        try {
+          mark(1, "busy", "loading");
+          log("[1/7] loading core modules");
+          for (var i = 0; i < CORE.length; i++) {
+            log("    " + CORE[i]);
+            await loadScript(ORIGIN + CORE[i]);
+          }
+          loaded["__core"] = 1;
+          mark(1, "ok");
+          log("[1/7] core modules loaded", "ok");
+
+          version.init();
+          log("    firmware " + version + " (impl bucket: 14.02)");
+
+          mark(2, "busy", "running");
+          arw.init();
+          mark(2, "ok");
+          log("[2/7] arw.init() — JSC primitive up", "ok");
+
+          mark(3, "busy", "running");
+          rop.init();
+          mark(3, "ok");
+          log("[3/7] rop.init() — bases + syscalls ready", "ok");
+          log("    (a 'free system memory' toast here is the browser's JSC heap notice; the run continues)", "cand");
+          // primitive is up: only now touch the DOM/localStorage, never during arw.init
+          flushLog();
+          safeToSave = true;
+          save("primitive-up");
+          openFull();
+
+          mark(4, "busy", "loading");
+          log("[4/7] loading kernel.js");
+          await loadScript(ORIGIN + "kernel.js");
+          mark(4, "ok");
+          log("[4/7] kernel.js loaded", "ok");
+
+          mark(5, "busy", "checking");
+          log("[5/7] device check, real errno per node");
+
+          // try both open modes; afterglow opens with flags=0, but a driver
+          // can require O_RDWR. remember the one that worked.
+          var apmOk0 = tryOpen("/dev/apm", 0) >= 0;
+          var apmOk2 = tryOpen("/dev/apm", 2) >= 0;
+          apmFlags = apmOk0 ? 0 : (apmOk2 ? 2 : null);
+
+          var apm0Ok0 = tryOpen("/dev/apm0", 0) >= 0;
+          var apm0Ok2 = tryOpen("/dev/apm0", 2) >= 0;
+          apm0Flags = apm0Ok0 ? 0 : (apm0Ok2 ? 2 : null);
+          tryOpen("/dev/dmem0", 0);
+          tryOpen("/dev/dmem1", 0);
+          tryOpen("/dev/zero", 0);
+          tryOpen("/dev/console", 0);
+          tryOpen("/dev/notification0", 1);
+
+          log("    --- /dev listing ---");
+          listDev();
+          mark(5, apmFlags === null ? "bad" : "ok", apmFlags === null ? "/dev/apm blocked" : "apm ok (0x" + apmFlags.toString(16) + ")");
+
+          if (apmFlags === null) {
+            log("");
+            log("RESULT: /dev/apm exists only if open() returned a fd — read the errno line above.", "cand");
+            log("ENOENT (2)  = node not in this process's devfs -> apm chain is unreachable.", "cand");
+            log("EPERM (1)   = node exists but this process is not allowed -> root gate.", "cand");
+            log("EINVAL/EBUSY = it opened before; retry can work.", "cand");
+            log("");
+            log("NEXT: press the button now labelled 'try lapse exploit'.", "cand");
+            log("lapse uses aio + ipv6 sockets, no /dev/apm, so it can still reach the kernel.", "cand");
+            mark(6, "wait", "press button");
+            setMode("lapse");
+            save("no-apm");
+            statusEl.textContent = "no apm — lapse next";
+            statusEl.className = "status err";
+            return;
+          }
+
+          mark(6, "busy", "afterglow");
+          await runAfterglow();
+          chainDone();
+        } catch (err) {
+          if (quiet) flushLog();
+          safeToSave = true;
+          log("");
+          log("RESULT: stopped — " + err.message, "bad");
+          if (/deserialize/i.test(err.message)) {
+            log("", "bad");
+            log("arw.init() died in the history.state round-trip — that is the JSC heap,", "cand");
+            log("not your console. it needs a clean browser process:", "cand");
+            log("  1. close every browser tab (or reboot the console),", "cand");
+            log("  2. reopen kern.html in a fresh tab,", "cand");
+            log("  3. press run once. do not retry in the same tab.", "cand");
+          }
+          if (lines.join("\n").indexOf("Unable to run krop") >= 0) {
+            log("the apm clone UAF no longer triggers — patched on " + label + ".", "bad");
+          }
+          save("error");
+          statusEl.textContent = "stopped";
+          statusEl.className = "status err";
+        }
+      }
+
+      /* ---------- lapse retry (button) ---------- */
+      var lapseTried = false;
+      async function startLapse() {
+        if (lapseTried) {
+          log("");
+          log("lapse already ran in this page. its globals are one-shot —", "cand");
+          log("reload the page (or reboot the console) and press run again.", "cand");
+          return;
+        }
+        lapseTried = true;
+        // do not wipe the device-check evidence above
+        $("jb").disabled = true; syncJb();
+        statusEl.textContent = "lapse";
+        statusEl.className = "status busy";
+        log("");
+        log("========== lapse attempt ==========", "cand");
+        try {
+          mark(1, "ok"); mark(2, "ok"); mark(3, "ok");
+          mark(4, "ok"); mark(5, "bad", "no apm");
+          await runLapse();
+          chainDone();
+        } catch (err) {
+          var msg = String((err && err.message) || err);
+          log("");
+          log("RESULT: lapse stopped — " + msg, "bad");
+          if (err && err.stack) {
+            var st = String(err.stack).split("\n")[0];
+            if (st && st !== msg) log("    at " + st, "cand");
+          }
+          if (/has no |not supported|is not defined|is not a function|worker|importScripts|Unknown function|not a string|blob/i.test(msg)) {
+            log("that is harness/offset plumbing, not proof the kernel bug is patched.", "cand");
+          } else {
+            log("if the message is a kernel assertion ('Expected ...'), the aio/ipv6 bug is patched.", "cand");
+            log("nothing was written before ARW, so the console should be fine.", "cand");
+          }
+          log("press 'copy log' and reload the page before another attempt.", "cand");
+          mark(6, "bad", "no ARW");
+          setMode("lapse");
+          save("lapse-error");
+          statusEl.textContent = "lapse failed";
+          statusEl.className = "status err";
+        }
+      }
+
+      /* ---------- jailbreak ---------- */
+      async function doJailbreak() {
+        if (mode === "lapse") { await startLapse(); return; }
+        if (mode !== "jailbreak") return;
+
+        $("jb").disabled = true;
+        mark(7, "busy", "running");
+        save("before-jailbreak");
+        try {
+          log("[7/7] find_all_proc()");
+          find_all_proc();
+          log("    allproc = " + allproc, "ok");
+
+          var pre = fn.setuid.invoke(0);
+          log("    setuid(0) before = " + pre);
+
+          log("[7/7] jailbreak() — patching ucred + root vnode");
+          jailbreak();
+
+          var post = fn.setuid.invoke(0);
+          log("    setuid(0) after  = " + post, post === 0 ? "ok" : "bad");
+
+          if (post === 0) {
+            mark(7, "ok", "root");
+            log("JAILBROKEN — uid 0, fd_rdir/fd_jdir patched.", "ok");
+            log("open dmem.html in this same tab and run the mapper.", "cand");
+            statusEl.textContent = "jailbroken";
+            statusEl.className = "status ok";
+            setMode("done");
+          } else {
+            mark(7, "bad", "no root");
+            log("RESULT: patch ran but setuid still fails — ucred offsets moved.", "bad");
+            statusEl.textContent = "no root";
+            statusEl.className = "status err";
+            setMode("jailbreak");
+          }
+          save("jb-done");
+        } catch (err) {
+          log("");
+          log("RESULT: jailbreak failed — " + err.message, "bad");
+          save("jb-error");
+          statusEl.textContent = "jb failed";
+          statusEl.className = "status err";
+          setMode("jailbreak");
+        }
+      }
+
+      /* ---------- button state ---------- */
+      function setMode(m) {
+        mode = m;
+        if (m === "lapse") {
+          $("jb").disabled = false;
+          $("jb").textContent = "try lapse exploit (no /dev/apm)";
+        } else if (m === "jailbreak") {
+          $("jb").disabled = false;
+          $("jb").textContent = "jailbreak — write ucred (risk: reset)";
+        } else if (m === "done") {
+          $("jb").disabled = true;
+          $("jb").textContent = "done — root";
+        } else {
+          $("jb").disabled = true;
+          $("jb").textContent = "locked — run the step first";
+        }
+        syncJb();
+      }
+      function syncJb() {
+        var b = $("full-jb");
+        if (!b) return;
+        b.disabled = $("jb").disabled;
+        b.textContent = $("jb").textContent;
+      }
+
+      /* ---------- UI ---------- */
+      function beginWork(labelText) {
+        logEl.textContent = "";
+        lines = [];
+        resetStages();
+        statusEl.textContent = labelText;
+        statusEl.className = "status busy";
+      }
+
+      var fw = detect();
+      var label = fw ? fw.major + "." + fw.minor.toString(16).padStart(2, "0") : null;
+      resetStages();
+      setMode("locked");
+
+      if (!fw) {
+        $("fwline").textContent = "not a PS4";
+        log("detected pc!");
+        statusEl.textContent = "pc";
+        statusEl.className = "status err";
+      } else {
+        $("fwline").innerHTML = "<span class='ok'>" + label + "</span>";
+      }
+
+      (function restore() {
+        try {
+          var raw = localStorage.getItem(SAVE_KEY);
+          if (!raw) return;
+          var p = JSON.parse(raw);
+          var box = document.createElement("div");
+          box.innerHTML = "last run " + p.when + " (stage <b>" + p.stage + "</b>)";
+          var btn = document.createElement("button");
+          btn.className = "btn"; btn.type = "button";
+          btn.textContent = "show last log"; btn.style.marginTop = "4px"; btn.style.padding = "6px";
+          btn.addEventListener("click", function () {
+            logEl.textContent = ""; lines = [];
+            (p.lines || []).forEach(function (l) { log(l); });
+          });
+          $("prev").appendChild(box);
+          $("prev").appendChild(btn);
+        } catch (e) {}
+      })();
+
+      $("run").addEventListener("click", function () {
+        if (!fw) return;
+        boot();
+      });
+
+      $("jb").addEventListener("click", doJailbreak);
+      $("full-jb").addEventListener("click", function () { closeFull(); doJailbreak(); });
+
+      function copyLog() {
+        var text = lines.join("\n");
+        function fallback() {
+          var ta = document.createElement("textarea");
+          ta.value = text;
+          document.body.appendChild(ta); ta.select();
+          try { document.execCommand("copy"); } catch (e) {}
+          document.body.removeChild(ta);
+        }
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).catch(fallback);
+        } else fallback();
+        statusEl.textContent = "log copied";
+      }
+      $("copy").addEventListener("click", copyLog);
+      $("full-copy").addEventListener("click", copyLog);
+      $("full-close").addEventListener("click", closeFull);
+      logEl.addEventListener("click", openFull);
+
+      try {
+        window.__boot = boot; window.__jb = doJailbreak; window.__derive = deriveBase;
+        window.__installLapseWorker = installLapseWorker;
+      } catch (e) {}
+    })();
+    </script>
+  </body>
+</html>
